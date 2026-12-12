@@ -6,7 +6,7 @@ pub mod redis;
 pub mod seed;
 pub mod store;
 
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::Router;
 
 use crate::store::AppState;
@@ -57,6 +57,16 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/inventory/ancillary-caps/restore",
             post(handlers::restore_ancillary),
+        )
+        // O&D allocations (PRD §3.2.4; intake-rescoped slice: management API
+        // + constrained availability only).
+        .route(
+            "/v1/od/allocations",
+            get(handlers::list_od_allocations).post(handlers::create_od_allocation),
+        )
+        .route(
+            "/v1/od/allocations/{allocation_id}",
+            get(handlers::get_od_allocation).put(handlers::update_od_allocation),
         )
         .with_state(state)
 }

@@ -64,14 +64,14 @@
 
 | ID | Requirement | Source | Phase | Repo status |
 |----|-------------|--------|-------|-------------|
-| FR-OD-01 | Leg capacity = physical truth; O&D layer defines per-pair allocation limits + nesting rules (OD_Pair / OD_Allocation) | PRD §3.2.4, D17 | MVP | tables in migration 0003; **no service/endpoints** — partial |
-| FR-OD-02 | O&D availability = min of constrained availability across itinerary legs | PRD §3.2.4 | MVP | min-across-legs exists; constrained-by-allocation not applied — partial |
+| FR-OD-01 | Leg capacity = physical truth; O&D layer defines per-pair allocation limits + nesting rules (OD_Pair / OD_Allocation) | PRD §3.2.4, D17 | MVP | tables in migration 0003; allocation API implemented (job-10); nesting-rule semantics stored verbatim, not enforced — partial |
+| FR-OD-02 | O&D availability = min of constrained availability across itinerary legs | PRD §3.2.4 | MVP | per-leg `od_constrained_available` = min(sellable, in-effect limit) implemented; `itinerary_available` stays min of unconstrained legs (full ADR formula deferred) — partial |
 | FR-OD-03 | Booking a connecting itinerary decrements **all legs atomically** (single SQLx transaction) | PRD §3.2.4, §3.4.2 | MVP | atomic multi-leg sell/hold implemented + tested in core; not yet exercised end-to-end through order flow (order-service missing) — partial |
 | FR-OD-04 | Servicing changes (rebooking, date change, cancellation) adjust all legs atomically | PRD §3.2.4, §3.4.2 | MVP | not implemented (order-service missing) — gap |
 | FR-OD-05 | RM creates/edits limits + nesting rules via UI with effective dates | PRD §3.2.4, D19 | MVP | no endpoints/UI — gap |
 | FR-OD-06 | AI recommends limit adjustments; auto-apply within same §3.6 guardrails | PRD §3.2.4, D19 | MVP | no AI service, no recommendation apply path — gap |
 | FR-OD-07 | Future network-flow optimizer feeds limits into control layer; never bypasses controls | PRD §3.2.4 | P2+ | boundary |
-| FR-OD-08 | O&D allocation API: GET/POST /v1/od/allocations, GET/PUT /v1/od/allocations/{id} | PRD §8.3 | MVP | in OpenAPI contract; **not implemented** — gap |
+| FR-OD-08 | O&D allocation API: GET/POST /v1/od/allocations, GET/PUT /v1/od/allocations/{id} | PRD §8.3 | MVP | implemented in inventory-service on both backends (job-10): list/filter/pagination, create/get, version-checked update; RM UI (FR-OD-05) and AI recommendations (FR-OD-06) remain open — partial |
 | FR-OD-09 | Tightening O&D to approval-only later = configuration change, not redesign | PRD §3.2.4, D19 | MVP (design constraint) | guardrail scope model must support it — noted |
 
 ## 5. Inventory Lifecycle & Seat Holds (FR-HLD)

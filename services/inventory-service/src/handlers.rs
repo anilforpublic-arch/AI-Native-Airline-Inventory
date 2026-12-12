@@ -2,18 +2,21 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 
 use crate::api::{
     AncillaryCapView, AncillaryConsumeRequest, AvailabilityRequest, AvailabilityResponse,
     ConfirmHoldRequest, EquipmentSwapRequest, EquipmentSwapResultView, ErrorBody,
     FlightCreateRequest, FlightListQuery, FlightPageView, FlightView, HoldCreateRequest,
-    HoldListQuery, LegAvailability, RecordView, SeatHoldView, ViolationView,
+    HoldListQuery, LegAvailability, OdAllocationCreateRequest, OdAllocationListQueryRequest,
+    OdAllocationPageView, OdAllocationUpdateRequest, OdAllocationView, RecordView, SeatHoldView,
+    ViolationView,
 };
 use crate::flights::{EquipmentSwapData, FlightCreateData};
 use crate::store::{
     AncillaryConsumeRequest as StoreAncillaryConsumeRequest, AppState, AvailabilityLegSpec,
-    GuardrailRecord, HoldLegSpec, HoldRequest, StoreError,
+    GuardrailRecord, HoldLegSpec, HoldRequest, OdAllocationCreateData, OdAllocationListQuery,
+    OdAllocationUpdateData, StoreError,
 };
 
 fn error_response(status: StatusCode, code: &str, message: impl std::fmt::Display) -> Response {
@@ -33,6 +36,12 @@ fn map_store_error(err: StoreError) -> Response {
             error_response(StatusCode::NOT_FOUND, "flight_not_found", err)
         }
         StoreError::HoldNotFound(_) => error_response(StatusCode::NOT_FOUND, "hold_not_found", err),
+        StoreError::AllocationNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "allocation_not_found", err)
+        }
+        StoreError::OdPairNotFound(_) => {
+            error_response(StatusCode::BAD_REQUEST, "unknown_od_pair", err)
+        }
         StoreError::CabinNotFound { .. } => {
             error_response(StatusCode::BAD_REQUEST, "unknown_cabin", err)
         }
@@ -63,6 +72,7 @@ pub async fn availability(
         .map(|query| AvailabilityLegSpec {
             flight_id: query.flight_id,
             cabin: query.cabin.clone(),
+            od_pair_id: query.od_pair_id,
         })
         .collect();
     match state.store.availability(&specs).await {
@@ -73,7 +83,7 @@ pub async fn availability(
                 .map(|leg| LegAvailability {
                     flight_id: leg.flight_id,
                     records: leg.records.iter().map(RecordView::from_data).collect(),
-                    od_constrained_available: None,
+                    od_constrained_available: leg.od_constrained_available,
                 })
                 .collect();
             Json(AvailabilityResponse {
@@ -419,6 +429,159 @@ pub async fn equipment_swap(
             };
             (status, Json(view)).into_response()
         }
+        Err(err) => map_store_error(err),
+    }
+}
+
+// -- O&D allocations (PRD §3.2.4) -------------------------------------------
+
+fn parse_od_datetime(value: &str, field: &str) -> Result<DateTime<Utc>, Response> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("{field} '{value}' is not a valid date-time (expected RFC 3339)"),
+            )
+        })
+}
+
+/// GET /v1/od/allocations — filter by `od_pair_id`, decimal-offset pagination.
+pub async fn list_od_allocations(
+    State(state): State<AppState>,
+    Query(query): Query<OdAllocationListQueryRequest>,
+) -> Response {
+    let store_query = OdAllocationListQuery {
+        od_pair_id: query.od_pair_id,
+        cursor: query.cursor.clone(),
+        limit: query.limit,
+    };
+    match state.store.list_od_allocations(&store_query).await {
+        Ok(page) => Json(OdAllocationPageView {
+            items: page.items.iter().map(OdAllocationView::from_data).collect(),
+            next_cursor: page.next_cursor,
+        })
+        .into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// POST /v1/od/allocations — 201 on success. `version` in the body is ignored;
+/// new rows always start at version 1.
+pub async fn create_od_allocation(
+    State(state): State<AppState>,
+    Json(req): Json<OdAllocationCreateRequest>,
+) -> Response {
+    let effective_from = match req.effective_from.as_deref() {
+        Some(value) => match parse_od_datetime(value, "effective_from") {
+            Ok(dt) => Some(dt),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    let effective_to = match req.effective_to.as_deref() {
+        Some(value) => match parse_od_datetime(value, "effective_to") {
+            Ok(dt) => Some(dt),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    let data = OdAllocationCreateData {
+        od_pair_id: req.od_pair_id,
+        leg_id: req.leg_id,
+        cabin: req.cabin.clone(),
+        allocation_limit: req.allocation_limit,
+        nesting_rule: req.nesting_rule.clone(),
+        effective_from,
+        effective_to,
+    };
+    match state.store.create_od_allocation(data).await {
+        Ok(alloc) => (
+            StatusCode::CREATED,
+            Json(OdAllocationView::from_data(&alloc)),
+        )
+            .into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// GET /v1/od/allocations/{allocation_id}
+pub async fn get_od_allocation(
+    State(state): State<AppState>,
+    Path(allocation_id): Path<uuid::Uuid>,
+) -> Response {
+    match state.store.get_od_allocation(allocation_id).await {
+        Ok(Some(alloc)) => Json(OdAllocationView::from_data(&alloc)).into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "allocation_not_found",
+            format!("unknown allocation {allocation_id}"),
+        ),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// PUT /v1/od/allocations/{allocation_id} — optimistic locking on `version`;
+/// omitted fields retain stored values, explicit `"effective_to": null`
+/// clears the window end. Presence is recovered from the raw body bytes
+/// (serde cannot distinguish absent from explicit null for `Option` fields).
+pub async fn update_od_allocation(
+    State(state): State<AppState>,
+    Path(allocation_id): Path<uuid::Uuid>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let req: OdAllocationUpdateRequest = match serde_json::from_slice(&bytes) {
+        Ok(req) => req,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("invalid request body: {err}"),
+            )
+        }
+    };
+    let present_keys: std::collections::HashSet<String> =
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
+            .unwrap_or_default();
+    let Some(expected_version) = req.version else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "version is required on update (optimistic locking)",
+        );
+    };
+    let effective_from = match req.effective_from.as_deref() {
+        Some(value) => match parse_od_datetime(value, "effective_from") {
+            Ok(dt) => Some(dt),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    let effective_to = match (&req.effective_to, present_keys.contains("effective_to")) {
+        (Some(value), _) => match parse_od_datetime(value, "effective_to") {
+            Ok(dt) => Some(Some(dt)),
+            Err(response) => return response,
+        },
+        // Key present but no value => explicit null => clear the window end.
+        (None, true) => Some(None),
+        // Key absent => retain the stored value.
+        (None, false) => None,
+    };
+    let data = OdAllocationUpdateData {
+        od_pair_id: req.od_pair_id,
+        leg_id: req.leg_id,
+        cabin: req.cabin.clone(),
+        allocation_limit: req.allocation_limit,
+        nesting_rule: req.nesting_rule.clone(),
+        effective_from,
+        effective_to,
+        expected_version,
+    };
+    match state.store.update_od_allocation(allocation_id, data).await {
+        Ok(alloc) => Json(OdAllocationView::from_data(&alloc)).into_response(),
         Err(err) => map_store_error(err),
     }
 }

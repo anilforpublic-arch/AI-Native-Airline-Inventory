@@ -182,4 +182,18 @@ Known-deferred from N3 (owned by later iterations, nothing dropped):
 - L2 Redis caching beyond hold TTL → N8/N10 (NFR-10).
 - Catalog inheritance display (FR-PRT-13) consuming the resolve provenance → N12.
 
+## Iteration — O&D allocations API + constrained availability (job-10, 2026-12-12)
+
+Implements the intake-rescoped slice of issue #10 in `services/inventory-service`: `GET/POST /v1/od/allocations`, `GET/PUT /v1/od/allocations/{id}` (migration 0003 tables, no new migration or contract change), and per-leg `od_constrained_available` on availability responses. Identical behaviour on the in-memory and Postgres backends via shared pure helpers in `store.rs` (`validate_od_allocation_fields`, `allocation_in_effect`, `select_in_effect_allocation`, `constrained_available`, `paginate_od_allocation_page`), mirroring the `flights.rs` precedent.
+
+| Area | Change | Rationale |
+|------|--------|-----------|
+| Allocation API (`api.rs` / `handlers.rs` / `lib.rs`) | `OdAllocationCreateRequest` / `OdAllocationUpdateRequest` / `OdAllocationView` / `OdAllocationPageView`; dates parsed in the handler (RFC 3339) so malformed input returns the `{code, message}` shape; PUT requires `version` and tracks `effective_to` presence from the raw body (absent = retain, explicit `null` = clear). Error mapping: `unknown_od_pair` (400), `invalid_request` (400), `allocation_not_found` (404), `conflict` (409 duplicate window / stale version). | Contract alignment (`ODAllocation`/`ODAllocationCreate`/`ODAllocationPage`); DD-07 error envelope. |
+| Store trait (`store.rs`) | `OdAllocationData` + create/update/list-query types; four new `InventoryStore` methods on both backends; `AvailabilityLegSpec.od_pair_id` + `AvailabilityLegRecord.od_constrained_available`; demo constants `DEMO_OD_PAIR_ID` / `DEMO_ALLOCATION_ID` with mirrored demo seeding (DEN→LAX pair, Y limit 10 in effect from 2020-01-01) and `reset()` parity. | Cross-backend conformance (AC-14); deterministic tests without fixture rows. |
+| Postgres (`postgres.rs`) | Bound-parameter SQLx only; duplicate `(od_pair_id, leg_id, cabin, effective_from)` unique-violation (23505) mapped to 409; update runs in a transaction with `SELECT … FOR UPDATE` + version-checked `UPDATE … WHERE version = $expected`; `reset()` clears `od_allocations`/`od_pairs` before `seed()`. | Race-proof conflicts; audit triggers (migration 0006) cover writes with no new app code. |
+| Constrained availability | Only when a leg names both `od_pair_id` and `cabin`: `min(sellable, in-effect limit)` (latest `effective_from`, tie-break highest `version`), else sellable; unknown pair in that case → 400 `unknown_od_pair`. `itinerary_available` unchanged (minimum of unconstrained leg availability). Holds untouched — limits never gate holds in this slice. | ADR-0002 D16/D17/D19 reading pinned by intake; booking-path enforcement deferred. |
+| Tests | New `tests/od_api.rs` (14 router tests) + `od_allocation_conformance` in `tests/store_conformance.rs` (both backends, Postgres gated on `DATABASE_URL`). | AC-01..AC-14. |
+
+Explicitly deferred (nothing dropped): booking/hold limit enforcement, `nesting_rule` semantics (stored/returned verbatim only), RM UI (FR-OD-05), AI recommendations (FR-OD-06), OD pair CRUD, and redefining `itinerary_available` as the constrained minimum.
+
 <!-- END OF DECISION LOG -->
