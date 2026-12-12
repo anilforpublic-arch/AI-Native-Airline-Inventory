@@ -1789,7 +1789,23 @@ impl InventoryStore for PostgresStore {
             return Err(StoreError::FlightNotFound(req.flight_id));
         }
 
-        // Validate cabin and record_id
+        // Validate cabin exists for this flight
+        let cabin_row: Option<FlightRow> = sqlx::query_as(&format!(
+            "SELECT {FLIGHT_COLUMNS} FROM flights WHERE id = $1 AND total_seats ? $2 FOR UPDATE"
+        ))
+        .bind(req.flight_id)
+        .bind(&req.cabin)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if cabin_row.is_none() {
+            return Err(StoreError::CabinNotFound {
+                cabin: req.cabin.clone(),
+                flight_id: req.flight_id,
+            });
+        }
+
+        // Validate record_id exists and is a bucket (not pool)
         let record_row: Option<RecordRow> = sqlx::query_as(
             "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
              FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND id = $3 AND record_type = 'bucket' FOR UPDATE"
@@ -1833,30 +1849,60 @@ impl InventoryStore for PostgresStore {
 
         // Count trailing hour auto_applied for circuit breaker
         let trailing_hour_cutoff = now - Duration::hours(1);
-        let scope_condition = match resolved.scope_type.as_str() {
-            "network" => "TRUE".to_string(),
-            "flight" => format!(
-                "(scope->>'flight_id')::uuid = '{}'",
-                resolved.scope_ref.unwrap()
-            ),
-            "cabin" => format!("scope->>'cabin' = '{}'", req.cabin),
-            "bucket" => format!(
-                "(scope->>'record_id')::uuid = '{}'",
-                resolved.scope_ref.unwrap()
-            ),
-            _ => "FALSE".to_string(),
+        let trailing_hour_auto_applied_count: i64 = match resolved.scope_type.as_str() {
+            "network" => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM ai_recommendations
+                 WHERE status = 'auto_applied'
+                   AND applied_at > $1",
+            )
+            .bind(trailing_hour_cutoff)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?,
+            "flight" => {
+                let flight_id = resolved.scope_ref.unwrap();
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM ai_recommendations
+                     WHERE status = 'auto_applied'
+                       AND applied_at > $1
+                       AND (scope->>'flight_id')::uuid = $2",
+                )
+                .bind(trailing_hour_cutoff)
+                .bind(flight_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+            }
+            "cabin" => {
+                let cabin = &req.cabin;
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM ai_recommendations
+                     WHERE status = 'auto_applied'
+                       AND applied_at > $1
+                       AND scope->>'cabin' = $2",
+                )
+                .bind(trailing_hour_cutoff)
+                .bind(cabin)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+            }
+            "bucket" => {
+                let record_id = resolved.scope_ref.unwrap();
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM ai_recommendations
+                     WHERE status = 'auto_applied'
+                       AND applied_at > $1
+                       AND (scope->>'record_id')::uuid = $2",
+                )
+                .bind(trailing_hour_cutoff)
+                .bind(record_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+            }
+            _ => 0,
         };
-        let trailing_hour_auto_applied_count: i64 = sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM ai_recommendations
-             WHERE status = 'auto_applied'
-               AND applied_at > $1
-               AND {}",
-            scope_condition
-        ))
-        .bind(trailing_hour_cutoff)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
 
         // Load world for evaluation
         let (world, _snapshot) = self.load_world(&mut tx, &[req.flight_id]).await?;
@@ -2198,9 +2244,33 @@ impl InventoryStore for PostgresStore {
         let (world, _snapshot) = self.load_world(&mut tx, &[flight_id]).await?;
         let bucket_snapshot =
             crate::recommendations::find_bucket_and_pool(&world, flight_id, &cabin, record_id)?;
-        let new_bucket_capacity = (bucket_snapshot.bucket_capacity as i64 + delta as i64) as u32;
-        let new_pool_capacity = (bucket_snapshot.pool_capacity as i64 - delta as i64) as u32;
 
+        // Compute candidate capacities in i64, check for overflow/negative before casting
+        let new_bucket_i64 = bucket_snapshot.bucket_capacity as i64 + delta as i64;
+        let new_pool_i64 = bucket_snapshot.pool_capacity as i64 - delta as i64;
+        let new_bucket_capacity = u32::try_from(new_bucket_i64)
+            .map_err(|_| StoreError::Invalid("new bucket capacity out of range".to_string()))?;
+        let new_pool_capacity = u32::try_from(new_pool_i64)
+            .map_err(|_| StoreError::Invalid("new pool capacity out of range".to_string()))?;
+
+        // Build pre-apply snapshot (rebased on current capacities) for before_state
+        let pre_apply_bucket_capacity = bucket_snapshot.bucket_capacity;
+        let pre_apply_pool_capacity = bucket_snapshot.pool_capacity;
+        let pre_apply_before_state = crate::recommendations::build_before_state(
+            &crate::recommendations::BucketSnapshot {
+                bucket_record_id: bucket_snapshot.bucket_record_id,
+                bucket_capacity: pre_apply_bucket_capacity,
+                bucket_committed: bucket_snapshot.bucket_committed,
+                pool_record_id: bucket_snapshot.pool_record_id,
+                pool_capacity: pre_apply_pool_capacity,
+                pool_committed: bucket_snapshot.pool_committed,
+                cabin_total: bucket_snapshot.cabin_total,
+            },
+            flight_id,
+            &cabin,
+        );
+
+        // Floor re-check using checked i64 values
         let floor_ok = crate::recommendations::check_floor_at_apply(
             &world,
             flight_id,
@@ -2294,13 +2364,14 @@ impl InventoryStore for PostgresStore {
             &cabin,
         );
 
-        // Update recommendation
+        // Update recommendation with refreshed before_state and new after_state
         sqlx::query(
             "UPDATE ai_recommendations
-             SET status = 'approved', after_state = $2, updated_at = $3, applied_at = $3
+             SET status = 'approved', before_state = $2, after_state = $3, updated_at = $4, applied_at = $4
              WHERE id = $1",
         )
         .bind(id)
+        .bind(Json(pre_apply_before_state.clone()))
         .bind(Json(after_state.clone()))
         .bind(now)
         .execute(&mut *tx)
@@ -2318,7 +2389,7 @@ impl InventoryStore for PostgresStore {
             id: rec_row.id,
             scope: rec_row.scope.0,
             proposed_change: rec_row.proposed_change.0,
-            before_state: rec_row.before_state.0,
+            before_state: pre_apply_before_state,
             after_state,
             status: RecommendationStatus::Approved,
             guardrail_checks: checks,
@@ -3548,7 +3619,23 @@ impl PostgresStore {
             return Err(StoreError::FlightNotFound(req.flight_id));
         }
 
-        // Validate cabin and record_id
+        // Validate cabin exists for this flight
+        let cabin_row: Option<FlightRow> = sqlx::query_as(&format!(
+            "SELECT {FLIGHT_COLUMNS} FROM flights WHERE id = $1 AND total_seats ? $2 FOR UPDATE"
+        ))
+        .bind(req.flight_id)
+        .bind(&req.cabin)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if cabin_row.is_none() {
+            return Err(StoreError::CabinNotFound {
+                cabin: req.cabin.clone(),
+                flight_id: req.flight_id,
+            });
+        }
+
+        // Validate record_id exists and is a bucket (not pool)
         let record_row: Option<RecordRow> = sqlx::query_as(
             "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
              FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND id = $3 AND record_type = 'bucket' FOR UPDATE"
@@ -3592,30 +3679,60 @@ impl PostgresStore {
 
         // Count trailing hour auto_applied for circuit breaker
         let trailing_hour_cutoff = now - Duration::hours(1);
-        let scope_condition = match resolved.scope_type.as_str() {
-            "network" => "TRUE".to_string(),
-            "flight" => format!(
-                "(scope->>'flight_id')::uuid = '{}'",
-                resolved.scope_ref.unwrap()
-            ),
-            "cabin" => format!("scope->>'cabin' = '{}'", req.cabin),
-            "bucket" => format!(
-                "(scope->>'record_id')::uuid = '{}'",
-                resolved.scope_ref.unwrap()
-            ),
-            _ => "FALSE".to_string(),
+        let trailing_hour_auto_applied_count: i64 = match resolved.scope_type.as_str() {
+            "network" => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM ai_recommendations
+                 WHERE status = 'auto_applied'
+                   AND applied_at > $1",
+            )
+            .bind(trailing_hour_cutoff)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?,
+            "flight" => {
+                let flight_id = resolved.scope_ref.unwrap();
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM ai_recommendations
+                     WHERE status = 'auto_applied'
+                       AND applied_at > $1
+                       AND (scope->>'flight_id')::uuid = $2",
+                )
+                .bind(trailing_hour_cutoff)
+                .bind(flight_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+            }
+            "cabin" => {
+                let cabin = &req.cabin;
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM ai_recommendations
+                     WHERE status = 'auto_applied'
+                       AND applied_at > $1
+                       AND scope->>'cabin' = $2",
+                )
+                .bind(trailing_hour_cutoff)
+                .bind(cabin)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+            }
+            "bucket" => {
+                let record_id = resolved.scope_ref.unwrap();
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM ai_recommendations
+                     WHERE status = 'auto_applied'
+                       AND applied_at > $1
+                       AND (scope->>'record_id')::uuid = $2",
+                )
+                .bind(trailing_hour_cutoff)
+                .bind(record_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+            }
+            _ => 0,
         };
-        let trailing_hour_auto_applied_count: i64 = sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM ai_recommendations
-             WHERE status = 'auto_applied'
-               AND applied_at > $1
-               AND {}",
-            scope_condition
-        ))
-        .bind(trailing_hour_cutoff)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
 
         // Load world for evaluation
         let (world, _snapshot) = self.load_world(&mut tx, &[req.flight_id]).await?;
@@ -3957,9 +4074,33 @@ impl PostgresStore {
         let (world, _snapshot) = self.load_world(&mut tx, &[flight_id]).await?;
         let bucket_snapshot =
             crate::recommendations::find_bucket_and_pool(&world, flight_id, &cabin, record_id)?;
-        let new_bucket_capacity = (bucket_snapshot.bucket_capacity as i64 + delta as i64) as u32;
-        let new_pool_capacity = (bucket_snapshot.pool_capacity as i64 - delta as i64) as u32;
 
+        // Compute candidate capacities in i64, check for overflow/negative before casting
+        let new_bucket_i64 = bucket_snapshot.bucket_capacity as i64 + delta as i64;
+        let new_pool_i64 = bucket_snapshot.pool_capacity as i64 - delta as i64;
+        let new_bucket_capacity = u32::try_from(new_bucket_i64)
+            .map_err(|_| StoreError::Invalid("new bucket capacity out of range".to_string()))?;
+        let new_pool_capacity = u32::try_from(new_pool_i64)
+            .map_err(|_| StoreError::Invalid("new pool capacity out of range".to_string()))?;
+
+        // Build pre-apply snapshot (rebased on current capacities) for before_state
+        let pre_apply_bucket_capacity = bucket_snapshot.bucket_capacity;
+        let pre_apply_pool_capacity = bucket_snapshot.pool_capacity;
+        let pre_apply_before_state = crate::recommendations::build_before_state(
+            &crate::recommendations::BucketSnapshot {
+                bucket_record_id: bucket_snapshot.bucket_record_id,
+                bucket_capacity: pre_apply_bucket_capacity,
+                bucket_committed: bucket_snapshot.bucket_committed,
+                pool_record_id: bucket_snapshot.pool_record_id,
+                pool_capacity: pre_apply_pool_capacity,
+                pool_committed: bucket_snapshot.pool_committed,
+                cabin_total: bucket_snapshot.cabin_total,
+            },
+            flight_id,
+            &cabin,
+        );
+
+        // Floor re-check using checked i64 values
         let floor_ok = crate::recommendations::check_floor_at_apply(
             &world,
             flight_id,
@@ -4053,13 +4194,14 @@ impl PostgresStore {
             &cabin,
         );
 
-        // Update recommendation
+        // Update recommendation with refreshed before_state and new after_state
         sqlx::query(
             "UPDATE ai_recommendations
-             SET status = 'approved', after_state = $2, updated_at = $3, applied_at = $3
+             SET status = 'approved', before_state = $2, after_state = $3, updated_at = $4, applied_at = $4
              WHERE id = $1",
         )
         .bind(id)
+        .bind(Json(pre_apply_before_state.clone()))
         .bind(Json(after_state.clone()))
         .bind(now)
         .execute(&mut *tx)
@@ -4077,7 +4219,7 @@ impl PostgresStore {
             id: rec_row.id,
             scope: rec_row.scope.0,
             proposed_change: rec_row.proposed_change.0,
-            before_state: rec_row.before_state.0,
+            before_state: pre_apply_before_state,
             after_state,
             status: RecommendationStatus::Approved,
             guardrail_checks: checks,

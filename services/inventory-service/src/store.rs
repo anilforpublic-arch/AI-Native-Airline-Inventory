@@ -1259,11 +1259,14 @@ impl InventoryStore for MemoryStore {
     }
 
     async fn approve_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
-        let mut recommendations = self.recommendations.lock().unwrap();
-        let mut rec = recommendations
-            .get(&id)
-            .cloned()
-            .ok_or(StoreError::RecommendationNotFound(id))?;
+        // Read/clone the recommendation first, then drop the guard to follow lock order
+        let rec = {
+            let recommendations = self.recommendations.lock().unwrap();
+            recommendations
+                .get(&id)
+                .cloned()
+                .ok_or(StoreError::RecommendationNotFound(id))?
+        };
 
         if rec.status != RecommendationStatus::Pending {
             return Err(StoreError::Conflict(
@@ -1297,7 +1300,7 @@ impl InventoryStore for MemoryStore {
             .ok_or_else(|| StoreError::Invalid("invalid proposed_change delta".to_string()))?
             as i32;
 
-        // Lock order: flight_meta → world
+        // Lock order: flight_meta → world → recommendations (append last per documented order)
         let _meta = self.flight_meta.lock().unwrap();
         let mut world = self.world.lock().unwrap();
         world.expire_due(Utc::now());
@@ -1305,8 +1308,31 @@ impl InventoryStore for MemoryStore {
         // Re-check floor at apply time (only floor is non-overridable)
         let bucket_snapshot =
             crate::recommendations::find_bucket_and_pool(&world, flight_id, &cabin, record_id)?;
-        let new_bucket_capacity = (bucket_snapshot.bucket_capacity as i64 + delta as i64) as u32;
-        let new_pool_capacity = (bucket_snapshot.pool_capacity as i64 - delta as i64) as u32;
+
+        // Compute candidate capacities in i64, check for overflow/negative before casting
+        let new_bucket_i64 = bucket_snapshot.bucket_capacity as i64 + delta as i64;
+        let new_pool_i64 = bucket_snapshot.pool_capacity as i64 - delta as i64;
+        let new_bucket_capacity = u32::try_from(new_bucket_i64)
+            .map_err(|_| StoreError::Invalid("new bucket capacity out of range".to_string()))?;
+        let new_pool_capacity = u32::try_from(new_pool_i64)
+            .map_err(|_| StoreError::Invalid("new pool capacity out of range".to_string()))?;
+
+        // Build pre-apply snapshot (rebased on current capacities) for before_state
+        let pre_apply_bucket_capacity = bucket_snapshot.bucket_capacity;
+        let pre_apply_pool_capacity = bucket_snapshot.pool_capacity;
+        let pre_apply_before_state = crate::recommendations::build_before_state(
+            &crate::recommendations::BucketSnapshot {
+                bucket_record_id: bucket_snapshot.bucket_record_id,
+                bucket_capacity: pre_apply_bucket_capacity,
+                bucket_committed: bucket_snapshot.bucket_committed,
+                pool_record_id: bucket_snapshot.pool_record_id,
+                pool_capacity: pre_apply_pool_capacity,
+                pool_committed: bucket_snapshot.pool_committed,
+                cabin_total: bucket_snapshot.cabin_total,
+            },
+            flight_id,
+            &cabin,
+        );
 
         let floor_ok = crate::recommendations::check_floor_at_apply(
             &world,
@@ -1337,10 +1363,7 @@ impl InventoryStore for MemoryStore {
         let pool_committed = pool.state.blocked + pool.state.holds + pool.state.confirmed;
 
         let now = Utc::now();
-        rec.status = RecommendationStatus::Approved;
-        rec.applied_at = Some(now);
-        rec.updated_at = now;
-        rec.after_state = crate::recommendations::build_after_state(
+        let after_state = crate::recommendations::build_after_state(
             applied_bucket_cap,
             applied_pool_cap,
             bucket_committed,
@@ -1350,16 +1373,32 @@ impl InventoryStore for MemoryStore {
             &cabin,
         );
 
-        recommendations.insert(id, rec.clone());
-        Ok(rec)
-    }
-
-    async fn reject_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        // Now acquire recommendations lock (last in lock order) to write back
         let mut recommendations = self.recommendations.lock().unwrap();
         let mut rec = recommendations
             .get(&id)
             .cloned()
             .ok_or(StoreError::RecommendationNotFound(id))?;
+
+        rec.status = RecommendationStatus::Approved;
+        rec.applied_at = Some(now);
+        rec.updated_at = now;
+        rec.before_state = pre_apply_before_state;
+        rec.after_state = after_state;
+
+        recommendations.insert(id, rec.clone());
+        Ok(rec)
+    }
+
+    async fn reject_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        // Read/clone first, then drop guard
+        let rec = {
+            let recommendations = self.recommendations.lock().unwrap();
+            recommendations
+                .get(&id)
+                .cloned()
+                .ok_or(StoreError::RecommendationNotFound(id))?
+        };
 
         if rec.status != RecommendationStatus::Pending {
             return Err(StoreError::Conflict(
@@ -1368,6 +1407,11 @@ impl InventoryStore for MemoryStore {
         }
 
         let now = Utc::now();
+        let mut recommendations = self.recommendations.lock().unwrap();
+        let mut rec = recommendations
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::RecommendationNotFound(id))?;
         rec.status = RecommendationStatus::Rejected;
         rec.updated_at = now;
 
@@ -1376,11 +1420,14 @@ impl InventoryStore for MemoryStore {
     }
 
     async fn rollback_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
-        let mut recommendations = self.recommendations.lock().unwrap();
-        let mut rec = recommendations
-            .get(&id)
-            .cloned()
-            .ok_or(StoreError::RecommendationNotFound(id))?;
+        // Read/clone first, then drop guard
+        let rec = {
+            let recommendations = self.recommendations.lock().unwrap();
+            recommendations
+                .get(&id)
+                .cloned()
+                .ok_or(StoreError::RecommendationNotFound(id))?
+        };
 
         if !matches!(
             rec.status,
@@ -1424,7 +1471,7 @@ impl InventoryStore for MemoryStore {
             .ok_or_else(|| StoreError::Invalid("invalid before_state pool_capacity".to_string()))?
             as u32;
 
-        // Lock order: flight_meta → world
+        // Lock order: flight_meta → world → recommendations (append last per documented order)
         let _meta = self.flight_meta.lock().unwrap();
         let mut world = self.world.lock().unwrap();
         world.expire_due(Utc::now());
@@ -1456,6 +1503,12 @@ impl InventoryStore for MemoryStore {
         )?;
 
         let now = Utc::now();
+        // Now acquire recommendations lock (last in lock order) to write back
+        let mut recommendations = self.recommendations.lock().unwrap();
+        let mut rec = recommendations
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::RecommendationNotFound(id))?;
         rec.status = RecommendationStatus::RolledBack;
         rec.updated_at = now;
         // after_state becomes the restored snapshot (same as before_state for capacity)
