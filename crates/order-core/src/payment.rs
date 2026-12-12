@@ -12,7 +12,11 @@ use crate::error::OrderError;
 pub trait PaymentGateway: Send + Sync {
     async fn authorize(&self, req: MockPaymentRequest) -> Result<MockPaymentResponse, OrderError>;
     async fn capture(&self, authorization_id: &str) -> Result<MockPaymentResponse, OrderError>;
-    async fn refund(&self, payment_id: &str, amount: f64) -> Result<MockPaymentResponse, OrderError>;
+    async fn refund(
+        &self,
+        payment_id: &str,
+        amount: f64,
+    ) -> Result<MockPaymentResponse, OrderError>;
 }
 
 /// Mock payment request
@@ -92,7 +96,11 @@ impl PaymentGateway for MockPaymentGateway {
         })
     }
 
-    async fn refund(&self, payment_id: &str, _amount: f64) -> Result<MockPaymentResponse, OrderError> {
+    async fn refund(
+        &self,
+        payment_id: &str,
+        _amount: f64,
+    ) -> Result<MockPaymentResponse, OrderError> {
         Ok(MockPaymentResponse {
             authorization_id: payment_id.to_string(),
             payment_id: Some(payment_id.to_string()),

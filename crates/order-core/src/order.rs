@@ -14,9 +14,9 @@ use crate::payment::OrderPaymentStatus;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderStatus {
-    Created,              // Hold active
-    PaymentAuthorized,    // Mock payment authorized
-    Ticketed,             // Ticket issued
+    Created,           // Hold active
+    PaymentAuthorized, // Mock payment authorized
+    Ticketed,          // Ticket issued
     CheckedIn,
     Boarded,
     Flown,
@@ -24,8 +24,8 @@ pub enum OrderStatus {
     Cancelled,
     Refunded,
     Voided,
-    Expired,              // Payment/hold window elapsed before authorization
-    Failed,               // Payment declined
+    Expired, // Payment/hold window elapsed before authorization
+    Failed,  // Payment declined
 }
 
 impl OrderStatus {

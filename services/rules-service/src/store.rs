@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rules_engine::{Action, Condition, Rule, RuleDomain, RuleScope, get_validator, RulesEngineError};
+use rules_engine::{
+    get_validator, Action, Condition, Rule, RuleDomain, RuleScope, RulesEngineError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -99,13 +101,30 @@ pub struct ImpactEstimate {
 
 #[async_trait]
 pub trait RuleStore: Send + Sync {
-    async fn create_rule(&self, req: crate::api::RuleCreateRequest, created_by: Option<Uuid>) -> Result<RuleRecord, StoreError>;
+    async fn create_rule(
+        &self,
+        req: crate::api::RuleCreateRequest,
+        created_by: Option<Uuid>,
+    ) -> Result<RuleRecord, StoreError>;
     async fn get_rule(&self, id: Uuid) -> Result<Option<RuleRecord>, StoreError>;
-    async fn list_rules(&self, query: crate::api::RuleListQuery) -> Result<(Vec<RuleRecord>, Option<String>), StoreError>;
-    async fn update_rule(&self, id: Uuid, req: crate::api::RuleUpdateRequest) -> Result<RuleRecord, StoreError>;
+    async fn list_rules(
+        &self,
+        query: crate::api::RuleListQuery,
+    ) -> Result<(Vec<RuleRecord>, Option<String>), StoreError>;
+    async fn update_rule(
+        &self,
+        id: Uuid,
+        req: crate::api::RuleUpdateRequest,
+    ) -> Result<RuleRecord, StoreError>;
     async fn delete_rule(&self, id: Uuid) -> Result<(), StoreError>;
-    async fn preview_rule(&self, req: crate::api::RulePreviewRequest) -> Result<RulePreviewResponse, StoreError>;
-    async fn validate_rule(&self, req: crate::api::RuleValidateRequest) -> Result<RuleValidateResponse, StoreError>;
+    async fn preview_rule(
+        &self,
+        req: crate::api::RulePreviewRequest,
+    ) -> Result<RulePreviewResponse, StoreError>;
+    async fn validate_rule(
+        &self,
+        req: crate::api::RuleValidateRequest,
+    ) -> Result<RuleValidateResponse, StoreError>;
 }
 
 pub struct MemoryStore {
@@ -122,7 +141,11 @@ impl MemoryStore {
 
 #[async_trait]
 impl RuleStore for MemoryStore {
-    async fn create_rule(&self, req: crate::api::RuleCreateRequest, created_by: Option<Uuid>) -> Result<RuleRecord, StoreError> {
+    async fn create_rule(
+        &self,
+        req: crate::api::RuleCreateRequest,
+        created_by: Option<Uuid>,
+    ) -> Result<RuleRecord, StoreError> {
         let actions = req.actions.clone();
         let conditions = req.conditions.clone();
         guard_action_domains(req.domain, &actions)?;
@@ -130,7 +153,8 @@ impl RuleStore for MemoryStore {
         // TODO(N5): nested-vs-flat JSON-schema shape mismatch can reject
         // well-formed rules until schema.rs is unified with serde tagged shapes.
         let validator = get_validator();
-        let rule_json = serde_json::to_value(&req).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let rule_json =
+            serde_json::to_value(&req).map_err(|e| StoreError::Internal(e.to_string()))?;
         validator.validate(&req.domain, &rule_json)?;
 
         let rule = Rule::new(
@@ -149,7 +173,13 @@ impl RuleStore for MemoryStore {
         rule.is_active = req.is_active.unwrap_or(true);
 
         let id = rule.id;
-        self.rules.lock().unwrap().insert(id, RuleRecord { rule: rule.clone(), created_by });
+        self.rules.lock().unwrap().insert(
+            id,
+            RuleRecord {
+                rule: rule.clone(),
+                created_by,
+            },
+        );
         Ok(RuleRecord { rule, created_by })
     }
 
@@ -157,7 +187,10 @@ impl RuleStore for MemoryStore {
         Ok(self.rules.lock().unwrap().get(&id).cloned())
     }
 
-    async fn list_rules(&self, query: crate::api::RuleListQuery) -> Result<(Vec<RuleRecord>, Option<String>), StoreError> {
+    async fn list_rules(
+        &self,
+        query: crate::api::RuleListQuery,
+    ) -> Result<(Vec<RuleRecord>, Option<String>), StoreError> {
         let rules = self.rules.lock().unwrap();
         let mut filtered: Vec<RuleRecord> = rules.values().cloned().collect();
 
@@ -171,19 +204,35 @@ impl RuleStore for MemoryStore {
             filtered.retain(|r| r.rule.is_active == is_active);
         }
 
-        filtered.sort_by(|a, b| b.rule.priority.cmp(&a.rule.priority).then_with(|| b.rule.created_at.cmp(&a.rule.created_at)));
+        filtered.sort_by(|a, b| {
+            b.rule
+                .priority
+                .cmp(&a.rule.priority)
+                .then_with(|| b.rule.created_at.cmp(&a.rule.created_at))
+        });
 
         let limit = query.limit.unwrap_or(50).min(200) as usize;
-        let start = query.cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+        let start = query
+            .cursor
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0);
         let end = (start + limit).min(filtered.len());
 
         let page = filtered[start..end].to_vec();
-        let next_cursor = if end < filtered.len() { Some(end.to_string()) } else { None };
+        let next_cursor = if end < filtered.len() {
+            Some(end.to_string())
+        } else {
+            None
+        };
 
         Ok((page, next_cursor))
     }
 
-    async fn update_rule(&self, id: Uuid, req: crate::api::RuleUpdateRequest) -> Result<RuleRecord, StoreError> {
+    async fn update_rule(
+        &self,
+        id: Uuid,
+        req: crate::api::RuleUpdateRequest,
+    ) -> Result<RuleRecord, StoreError> {
         let mut rules = self.rules.lock().unwrap();
         let record = rules.get_mut(&id).ok_or(StoreError::RuleNotFound(id))?;
 
@@ -223,7 +272,8 @@ impl RuleStore for MemoryStore {
         // Validate if conditions or actions changed
         if req.conditions.is_some() || req.actions.is_some() {
             let validator = get_validator();
-            let rule_json = serde_json::to_value(&record.rule).map_err(|e| StoreError::Internal(e.to_string()))?;
+            let rule_json = serde_json::to_value(&record.rule)
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
             validator.validate(&record.rule.domain, &rule_json)?;
         }
 
@@ -238,7 +288,10 @@ impl RuleStore for MemoryStore {
         Ok(())
     }
 
-    async fn preview_rule(&self, req: crate::api::RulePreviewRequest) -> Result<RulePreviewResponse, StoreError> {
+    async fn preview_rule(
+        &self,
+        req: crate::api::RulePreviewRequest,
+    ) -> Result<RulePreviewResponse, StoreError> {
         let actions = req.actions.clone();
         let conditions = req.conditions.clone();
         guard_action_domains(req.domain, &actions)?;
@@ -271,19 +324,24 @@ impl RuleStore for MemoryStore {
         })
     }
 
-    async fn validate_rule(&self, req: crate::api::RuleValidateRequest) -> Result<RuleValidateResponse, StoreError> {
+    async fn validate_rule(
+        &self,
+        req: crate::api::RuleValidateRequest,
+    ) -> Result<RuleValidateResponse, StoreError> {
         let validator = get_validator();
         let mut errors = Vec::new();
 
         for condition in &req.conditions {
-            let cond_json = serde_json::to_value(condition).map_err(|e| StoreError::Internal(e.to_string()))?;
+            let cond_json =
+                serde_json::to_value(condition).map_err(|e| StoreError::Internal(e.to_string()))?;
             if let Err(e) = validator.validate_condition(&req.domain, &cond_json) {
                 errors.push(e.to_string());
             }
         }
 
         for action in &req.actions {
-            let action_json = serde_json::to_value(action).map_err(|e| StoreError::Internal(e.to_string()))?;
+            let action_json =
+                serde_json::to_value(action).map_err(|e| StoreError::Internal(e.to_string()))?;
             if let Err(e) = validator.validate_action(&req.domain, &action_json) {
                 errors.push(e.to_string());
             }

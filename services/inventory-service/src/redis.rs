@@ -59,8 +59,12 @@ impl HoldCache {
             // than writing a key that is dead on arrival.
             return Ok(());
         }
-        let payload = serde_json::to_string(hold)
-            .map_err(|e| redis::RedisError::from(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())))?;
+        let payload = serde_json::to_string(hold).map_err(|e| {
+            redis::RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ))
+        })?;
         let key = Self::key(hold.id);
         let _: () = redis::cmd("SET")
             .arg(key)
@@ -116,7 +120,10 @@ impl HoldCache {
                 .query_async(&mut self.conn.clone())
                 .await?;
             for key in keys {
-                if let Some(id) = key.strip_prefix(KEY_PREFIX).and_then(|s| Uuid::parse_str(s).ok()) {
+                if let Some(id) = key
+                    .strip_prefix(KEY_PREFIX)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                {
                     ids.push(id);
                 }
             }

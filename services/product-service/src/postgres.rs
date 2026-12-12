@@ -149,9 +149,7 @@ fn parse_category(value: &str) -> Result<ProductCategory, StoreError> {
         "ancillary" => Ok(ProductCategory::Ancillary),
         "bundle" => Ok(ProductCategory::Bundle),
         "service" => Ok(ProductCategory::Service),
-        other => Err(StoreError::Internal(format!(
-            "unknown category '{other}'"
-        ))),
+        other => Err(StoreError::Internal(format!("unknown category '{other}'"))),
     }
 }
 
@@ -161,9 +159,7 @@ fn parse_lifecycle(value: &str) -> Result<ProductLifecycle, StoreError> {
         "active" => Ok(ProductLifecycle::Active),
         "deprecated" => Ok(ProductLifecycle::Deprecated),
         "retired" => Ok(ProductLifecycle::Retired),
-        other => Err(StoreError::Internal(format!(
-            "unknown lifecycle '{other}'"
-        ))),
+        other => Err(StoreError::Internal(format!("unknown lifecycle '{other}'"))),
     }
 }
 
@@ -174,9 +170,7 @@ fn parse_data_type(value: &str) -> Result<AttributeDataType, StoreError> {
         "decimal" => Ok(AttributeDataType::Decimal),
         "boolean" => Ok(AttributeDataType::Boolean),
         "enum" => Ok(AttributeDataType::Enum),
-        other => Err(StoreError::Internal(format!(
-            "unknown data_type '{other}'"
-        ))),
+        other => Err(StoreError::Internal(format!("unknown data_type '{other}'"))),
     }
 }
 
@@ -327,7 +321,10 @@ impl ProductStore for PostgresStore {
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-        Ok(row.map(Self::row_to_product).transpose()?.map(|product| ProductRecord { product }))
+        Ok(row
+            .map(Self::row_to_product)
+            .transpose()?
+            .map(|product| ProductRecord { product }))
     }
 
     async fn list_products(
@@ -617,23 +614,24 @@ impl ProductStore for PostgresStore {
             Err(err) if is_foreign_key_violation(&err) => {
                 return Err(StoreError::Validation(format!(
                     "flight {} does not exist (attribute_overrides.flight_id references flights)",
-                    req.flight_id
-                        .map(|f| f.to_string())
-                        .unwrap_or_default()
+                    req.flight_id.map(|f| f.to_string()).unwrap_or_default()
                 )));
             }
             Err(err) => return Err(StoreError::Internal(err.to_string())),
         }
 
-        let row: Option<AttributeOverrideRow> =
-            sqlx::query_as(&format!("SELECT {OVERRIDE_COLS} FROM attribute_overrides WHERE id = $1"))
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: Option<AttributeOverrideRow> = sqlx::query_as(&format!(
+            "SELECT {OVERRIDE_COLS} FROM attribute_overrides WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
         row.map(Self::row_to_override)
             .transpose()?
-            .ok_or(StoreError::Internal("override vanished after insert".into()))
+            .ok_or(StoreError::Internal(
+                "override vanished after insert".into(),
+            ))
     }
 
     async fn update_attribute_override(
@@ -794,11 +792,12 @@ impl ProductStore for PostgresStore {
         }
         // The referenced fare product must exist (DB FK enforced anyway —
         // surface it as a clean 404 before the insert).
-        let product_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM products WHERE id = $1")
-            .bind(req.product_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let product_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM products WHERE id = $1")
+                .bind(req.product_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
         if product_exists.is_none() {
             return Err(StoreError::ProductNotFound(req.product_id));
         }
@@ -833,15 +832,18 @@ impl ProductStore for PostgresStore {
             Err(err) => return Err(StoreError::Internal(err.to_string())),
         }
 
-        let row: Option<CompatibilityRow> =
-            sqlx::query_as(&format!("SELECT {COMPAT_COLS} FROM attribute_compatibility WHERE id = $1"))
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: Option<CompatibilityRow> = sqlx::query_as(&format!(
+            "SELECT {COMPAT_COLS} FROM attribute_compatibility WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
         row.map(Self::row_to_compatibility)
             .transpose()?
-            .ok_or(StoreError::Internal("compatibility rule vanished after insert".into()))
+            .ok_or(StoreError::Internal(
+                "compatibility rule vanished after insert".into(),
+            ))
     }
 
     async fn update_attribute_compatibility(
@@ -932,12 +934,11 @@ impl ProductStore for PostgresStore {
     ) -> Result<crate::api::CompatibilityCheckResponse, StoreError> {
         // Both products must exist (clean 404s before evaluation).
         for product_id in [req.product_id, req.candidate_product_id] {
-            let exists: Option<Uuid> =
-                sqlx::query_scalar("SELECT id FROM products WHERE id = $1")
-                    .bind(product_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM products WHERE id = $1")
+                .bind(product_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
             if exists.is_none() {
                 return Err(StoreError::ProductNotFound(product_id));
             }

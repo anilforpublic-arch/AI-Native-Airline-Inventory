@@ -9,7 +9,7 @@ use crate::api::{
     AttributeOverrideResponse, AttributeOverrideUpdateRequest, AttributeResponse,
     CompatibilityCheckRequest, CompatibilityCreateRequest, CompatibilityListQuery,
     CompatibilityResponse, CompatibilityUpdateRequest, ErrorBody, OverrideResolveQuery,
-    ProductCreateRequest, ProductListQuery, ProductResponse, ProductPage, ProductUpdateRequest,
+    ProductCreateRequest, ProductListQuery, ProductPage, ProductResponse, ProductUpdateRequest,
 };
 use crate::store::{AppState, StoreError};
 
@@ -26,18 +26,42 @@ fn error_response(status: StatusCode, code: &str, message: impl std::fmt::Displa
 
 fn map_store_error(err: StoreError) -> Response {
     match err {
-        StoreError::ProductNotFound(_) => error_response(StatusCode::NOT_FOUND, "product_not_found", err),
-        StoreError::ProductCodeExists(_) => error_response(StatusCode::CONFLICT, "product_code_exists", err),
-        StoreError::AttributeNotFound(_) => error_response(StatusCode::NOT_FOUND, "attribute_not_found", err),
-        StoreError::AttributeNameExists(_) => error_response(StatusCode::CONFLICT, "attribute_name_exists", err),
-        StoreError::AttributeOverrideNotFound(_) => error_response(StatusCode::NOT_FOUND, "attribute_override_not_found", err),
-        StoreError::AttributeOverrideExists(_) => error_response(StatusCode::CONFLICT, "attribute_override_exists", err),
-        StoreError::CompatibilityRuleNotFound(_) => error_response(StatusCode::NOT_FOUND, "compatibility_rule_not_found", err),
-        StoreError::CompatibilityRuleExists(_) => error_response(StatusCode::CONFLICT, "compatibility_rule_exists", err),
-        StoreError::VersionConflict { .. } => error_response(StatusCode::CONFLICT, "version_conflict", err),
-        StoreError::InvalidLifecycle(_) => error_response(StatusCode::BAD_REQUEST, "invalid_lifecycle", err),
-        StoreError::Validation(_) => error_response(StatusCode::BAD_REQUEST, "validation_error", err),
-        StoreError::Internal(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", err),
+        StoreError::ProductNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "product_not_found", err)
+        }
+        StoreError::ProductCodeExists(_) => {
+            error_response(StatusCode::CONFLICT, "product_code_exists", err)
+        }
+        StoreError::AttributeNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "attribute_not_found", err)
+        }
+        StoreError::AttributeNameExists(_) => {
+            error_response(StatusCode::CONFLICT, "attribute_name_exists", err)
+        }
+        StoreError::AttributeOverrideNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "attribute_override_not_found", err)
+        }
+        StoreError::AttributeOverrideExists(_) => {
+            error_response(StatusCode::CONFLICT, "attribute_override_exists", err)
+        }
+        StoreError::CompatibilityRuleNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "compatibility_rule_not_found", err)
+        }
+        StoreError::CompatibilityRuleExists(_) => {
+            error_response(StatusCode::CONFLICT, "compatibility_rule_exists", err)
+        }
+        StoreError::VersionConflict { .. } => {
+            error_response(StatusCode::CONFLICT, "version_conflict", err)
+        }
+        StoreError::InvalidLifecycle(_) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_lifecycle", err)
+        }
+        StoreError::Validation(_) => {
+            error_response(StatusCode::BAD_REQUEST, "validation_error", err)
+        }
+        StoreError::Internal(_) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", err)
+        }
     }
 }
 
@@ -55,10 +79,7 @@ pub async fn create_product(
     }
 }
 
-pub async fn get_product(
-    State(state): State<AppState>,
-    Path(product_id): Path<Uuid>,
-) -> Response {
+pub async fn get_product(State(state): State<AppState>, Path(product_id): Path<Uuid>) -> Response {
     match state.store.get_product(product_id).await {
         Ok(Some(record)) => Json(ProductResponse::from_product(&record.product)).into_response(),
         Ok(None) => error_response(
@@ -76,7 +97,10 @@ pub async fn list_products(
 ) -> Response {
     match state.store.list_products(query).await {
         Ok((products, next_cursor)) => Json(ProductPage {
-            items: products.into_iter().map(|r| ProductResponse::from_product(&r.product)).collect(),
+            items: products
+                .into_iter()
+                .map(|r| ProductResponse::from_product(&r.product))
+                .collect(),
             next_cursor,
         })
         .into_response(),
@@ -124,7 +148,9 @@ pub async fn get_attribute(
     Path(attribute_id): Path<Uuid>,
 ) -> Response {
     match state.store.get_attribute(attribute_id).await {
-        Ok(Some(record)) => Json(AttributeResponse::from_attribute(&record.attribute)).into_response(),
+        Ok(Some(record)) => {
+            Json(AttributeResponse::from_attribute(&record.attribute)).into_response()
+        }
         Ok(None) => error_response(
             StatusCode::NOT_FOUND,
             "attribute_not_found",
@@ -134,11 +160,15 @@ pub async fn get_attribute(
     }
 }
 
-pub async fn list_attributes(
-    State(state): State<AppState>,
-) -> Response {
+pub async fn list_attributes(State(state): State<AppState>) -> Response {
     match state.store.list_attributes().await {
-        Ok(attributes) => Json(attributes.into_iter().map(|r| AttributeResponse::from_attribute(&r.attribute)).collect::<Vec<_>>()).into_response(),
+        Ok(attributes) => Json(
+            attributes
+                .into_iter()
+                .map(|r| AttributeResponse::from_attribute(&r.attribute))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Err(err) => map_store_error(err),
     }
 }
@@ -180,7 +210,11 @@ pub async fn update_attribute_override(
     Path(override_id): Path<Uuid>,
     Json(req): Json<AttributeOverrideUpdateRequest>,
 ) -> Response {
-    match state.store.update_attribute_override(override_id, req).await {
+    match state
+        .store
+        .update_attribute_override(override_id, req)
+        .await
+    {
         Ok(record) => Json(AttributeOverrideResponse::from_record(&record)).into_response(),
         Err(err) => map_store_error(err),
     }
@@ -244,7 +278,11 @@ pub async fn update_attribute_compatibility(
     Path(rule_id): Path<Uuid>,
     Json(req): Json<CompatibilityUpdateRequest>,
 ) -> Response {
-    match state.store.update_attribute_compatibility(rule_id, req).await {
+    match state
+        .store
+        .update_attribute_compatibility(rule_id, req)
+        .await
+    {
         Ok(record) => Json(CompatibilityResponse::from_record(&record)).into_response(),
         Err(err) => map_store_error(err),
     }

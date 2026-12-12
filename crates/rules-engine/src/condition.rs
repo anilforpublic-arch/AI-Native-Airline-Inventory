@@ -24,21 +24,13 @@ pub enum ConditionField {
         dow: DayOfWeek,
     },
     /// Cabin condition (e.g., cabin = "C")
-    Cabin {
-        value: String,
-    },
+    Cabin { value: String },
     /// O&D pair condition (e.g., od_pair = "OD-DEN-LAX")
-    OdPair {
-        value: String,
-    },
+    OdPair { value: String },
     /// Segment condition (e.g., segment = "leisure")
-    Segment {
-        value: String,
-    },
+    Segment { value: String },
     /// Channel condition (e.g., channel = "ndc")
-    Channel {
-        value: String,
-    },
+    Channel { value: String },
     /// Customer segment condition (loyalty tier, corporate)
     CustomerSegment {
         #[serde(flatten)]
@@ -196,7 +188,11 @@ pub struct Condition {
 
 impl Condition {
     pub fn new(field: ConditionField, operator: ConditionOperator, value: ConditionValue) -> Self {
-        Self { field, operator, value }
+        Self {
+            field,
+            operator,
+            value,
+        }
     }
 }
 
@@ -228,7 +224,9 @@ mod tests {
 
     #[test]
     fn day_of_week_matches() {
-        let dow = DayOfWeek { days: vec![1, 2, 3, 4, 5] }; // Mon-Fri
+        let dow = DayOfWeek {
+            days: vec![1, 2, 3, 4, 5],
+        }; // Mon-Fri
         let monday = Utc.with_ymd_and_hms(2027, 1, 4, 12, 0, 0).unwrap(); // Monday
         let saturday = Utc.with_ymd_and_hms(2027, 1, 9, 12, 0, 0).unwrap(); // Saturday
         assert!(dow.matches(&monday));

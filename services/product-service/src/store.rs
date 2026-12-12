@@ -129,10 +129,7 @@ pub(crate) fn validate_override_shape(
             }
         }
     }
-    if route_id
-        .as_deref()
-        .is_some_and(|r| r.trim().is_empty())
-    {
+    if route_id.as_deref().is_some_and(|r| r.trim().is_empty()) {
         return Err(StoreError::Validation(
             "route_id must not be empty".to_string(),
         ));
@@ -160,9 +157,7 @@ pub(crate) fn merge_override_levels(
     use crate::api::OverrideScope;
     let applies = |o: &AttributeOverrideRecord| match o.scope_type {
         OverrideScope::Network => true,
-        OverrideScope::Route => {
-            route_id.is_some_and(|r| o.route_id.as_deref() == Some(r))
-        }
+        OverrideScope::Route => route_id.is_some_and(|r| o.route_id.as_deref() == Some(r)),
         OverrideScope::Flight => flight_id.is_some_and(|f| o.flight_id == Some(f)),
     };
     let mut sorted: Vec<&AttributeOverrideRecord> = overrides
@@ -230,8 +225,14 @@ pub(crate) fn evaluate_compatibility(
     }
     let candidate_category = category_to_str(candidate.category);
     for rule in matching.iter().copied() {
-        let by_category = rule.allowed_categories.iter().any(|c| c == candidate_category);
-        let by_code = rule.allowed_product_codes.iter().any(|c| c == &candidate.code);
+        let by_category = rule
+            .allowed_categories
+            .iter()
+            .any(|c| c == candidate_category);
+        let by_code = rule
+            .allowed_product_codes
+            .iter()
+            .any(|c| c == &candidate.code);
         if !by_category && !by_code {
             return CompatibilityVerdict {
                 allowed: false,
@@ -258,13 +259,27 @@ pub(crate) fn evaluate_compatibility(
 
 #[async_trait]
 pub trait ProductStore: Send + Sync {
-    async fn create_product(&self, req: crate::api::ProductCreateRequest, created_by: Option<Uuid>) -> Result<ProductRecord, StoreError>;
+    async fn create_product(
+        &self,
+        req: crate::api::ProductCreateRequest,
+        created_by: Option<Uuid>,
+    ) -> Result<ProductRecord, StoreError>;
     async fn get_product(&self, id: Uuid) -> Result<Option<ProductRecord>, StoreError>;
-    async fn list_products(&self, query: crate::api::ProductListQuery) -> Result<(Vec<ProductRecord>, Option<String>), StoreError>;
-    async fn update_product(&self, id: Uuid, req: crate::api::ProductUpdateRequest) -> Result<ProductRecord, StoreError>;
+    async fn list_products(
+        &self,
+        query: crate::api::ProductListQuery,
+    ) -> Result<(Vec<ProductRecord>, Option<String>), StoreError>;
+    async fn update_product(
+        &self,
+        id: Uuid,
+        req: crate::api::ProductUpdateRequest,
+    ) -> Result<ProductRecord, StoreError>;
     async fn delete_product(&self, id: Uuid) -> Result<(), StoreError>;
-    
-    async fn create_attribute(&self, req: crate::api::AttributeCreateRequest) -> Result<AttributeRecord, StoreError>;
+
+    async fn create_attribute(
+        &self,
+        req: crate::api::AttributeCreateRequest,
+    ) -> Result<AttributeRecord, StoreError>;
     async fn get_attribute(&self, id: Uuid) -> Result<Option<AttributeRecord>, StoreError>;
     async fn list_attributes(&self) -> Result<Vec<AttributeRecord>, StoreError>;
 
@@ -347,7 +362,11 @@ impl MemoryStore {
 
 #[async_trait]
 impl ProductStore for MemoryStore {
-    async fn create_product(&self, req: crate::api::ProductCreateRequest, created_by: Option<Uuid>) -> Result<ProductRecord, StoreError> {
+    async fn create_product(
+        &self,
+        req: crate::api::ProductCreateRequest,
+        created_by: Option<Uuid>,
+    ) -> Result<ProductRecord, StoreError> {
         let mut products_by_code = self.products_by_code.lock().unwrap();
         if products_by_code.contains_key(&req.code) {
             return Err(StoreError::ProductCodeExists(req.code));
@@ -363,7 +382,8 @@ impl ProductStore for MemoryStore {
             currency: req.currency,
             capacity_cap: req.capacity_cap,
             created_by,
-        }).map_err(|e| StoreError::Validation(e.to_string()))?;
+        })
+        .map_err(|e| StoreError::Validation(e.to_string()))?;
 
         let id = product.id;
         products_by_code.insert(req.code, id);
@@ -374,10 +394,19 @@ impl ProductStore for MemoryStore {
     }
 
     async fn get_product(&self, id: Uuid) -> Result<Option<ProductRecord>, StoreError> {
-        Ok(self.products.lock().unwrap().get(&id).cloned().map(|p| ProductRecord { product: p }))
+        Ok(self
+            .products
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .map(|p| ProductRecord { product: p }))
     }
 
-    async fn list_products(&self, query: crate::api::ProductListQuery) -> Result<(Vec<ProductRecord>, Option<String>), StoreError> {
+    async fn list_products(
+        &self,
+        query: crate::api::ProductListQuery,
+    ) -> Result<(Vec<ProductRecord>, Option<String>), StoreError> {
         let products = self.products.lock().unwrap();
         let mut filtered: Vec<Product> = products.values().cloned().collect();
 
@@ -392,21 +421,35 @@ impl ProductStore for MemoryStore {
         filtered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
 
         let limit = query.limit.unwrap_or(50).min(200) as usize;
-        let start = query.cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+        let start = query
+            .cursor
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0);
         let end = (start + limit).min(filtered.len());
-        
-        let page: Vec<ProductRecord> = filtered[start..end].iter()
+
+        let page: Vec<ProductRecord> = filtered[start..end]
+            .iter()
             .map(|p| ProductRecord { product: p.clone() })
             .collect();
-        
-        let next_cursor = if end < filtered.len() { Some(end.to_string()) } else { None };
-        
+
+        let next_cursor = if end < filtered.len() {
+            Some(end.to_string())
+        } else {
+            None
+        };
+
         Ok((page, next_cursor))
     }
 
-    async fn update_product(&self, id: Uuid, req: crate::api::ProductUpdateRequest) -> Result<ProductRecord, StoreError> {
+    async fn update_product(
+        &self,
+        id: Uuid,
+        req: crate::api::ProductUpdateRequest,
+    ) -> Result<ProductRecord, StoreError> {
         let mut products = self.products.lock().unwrap();
-        let product = products.get_mut(&id).ok_or(StoreError::ProductNotFound(id))?;
+        let product = products
+            .get_mut(&id)
+            .ok_or(StoreError::ProductNotFound(id))?;
 
         let update = product_core::ProductUpdate {
             name: req.name,
@@ -420,22 +463,31 @@ impl ProductStore for MemoryStore {
         };
 
         product.apply_update(update).map_err(|e| match e {
-            product_core::ProductError::VersionConflict { expected, actual } => StoreError::VersionConflict { expected, actual },
+            product_core::ProductError::VersionConflict { expected, actual } => {
+                StoreError::VersionConflict { expected, actual }
+            }
             product_core::ProductError::InvalidLifecycle(msg) => StoreError::InvalidLifecycle(msg),
             other => StoreError::Validation(other.to_string()),
         })?;
 
-        Ok(ProductRecord { product: product.clone() })
+        Ok(ProductRecord {
+            product: product.clone(),
+        })
     }
 
     async fn delete_product(&self, id: Uuid) -> Result<(), StoreError> {
         let mut products = self.products.lock().unwrap();
-        let product = products.remove(&id).ok_or(StoreError::ProductNotFound(id))?;
+        let product = products
+            .remove(&id)
+            .ok_or(StoreError::ProductNotFound(id))?;
         self.products_by_code.lock().unwrap().remove(&product.code);
         Ok(())
     }
 
-    async fn create_attribute(&self, req: crate::api::AttributeCreateRequest) -> Result<AttributeRecord, StoreError> {
+    async fn create_attribute(
+        &self,
+        req: crate::api::AttributeCreateRequest,
+    ) -> Result<AttributeRecord, StoreError> {
         let mut attributes_by_name = self.attributes_by_name.lock().unwrap();
         if attributes_by_name.contains_key(&req.name) {
             return Err(StoreError::AttributeNameExists(req.name));
@@ -446,22 +498,39 @@ impl ProductStore for MemoryStore {
             data_type: req.data_type,
             allowed_values: req.allowed_values,
             is_inventory_relevant: req.is_inventory_relevant,
-        }).map_err(|e| StoreError::Validation(e.to_string()))?;
+        })
+        .map_err(|e| StoreError::Validation(e.to_string()))?;
 
         let id = attribute.id;
         attributes_by_name.insert(req.name, id);
         drop(attributes_by_name);
 
-        self.attributes.lock().unwrap().insert(id, attribute.clone());
+        self.attributes
+            .lock()
+            .unwrap()
+            .insert(id, attribute.clone());
         Ok(AttributeRecord { attribute })
     }
 
     async fn get_attribute(&self, id: Uuid) -> Result<Option<AttributeRecord>, StoreError> {
-        Ok(self.attributes.lock().unwrap().get(&id).cloned().map(|a| AttributeRecord { attribute: a }))
+        Ok(self
+            .attributes
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .map(|a| AttributeRecord { attribute: a }))
     }
 
     async fn list_attributes(&self) -> Result<Vec<AttributeRecord>, StoreError> {
-        Ok(self.attributes.lock().unwrap().values().cloned().map(|a| AttributeRecord { attribute: a }).collect())
+        Ok(self
+            .attributes
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .map(|a| AttributeRecord { attribute: a })
+            .collect())
     }
 
     // -- N3e: attribute inheritance (FR-PRT-09) ------------------------------
@@ -620,11 +689,8 @@ impl ProductStore for MemoryStore {
         // Postgres backend documents — no implicit flight→route derivation).
         let overrides = self.attribute_overrides.lock().unwrap();
         let all: Vec<AttributeOverrideRecord> = overrides.values().cloned().collect();
-        let (attributes, provenance) = merge_override_levels(
-            &all,
-            query.route_id.as_deref(),
-            query.flight_id,
-        );
+        let (attributes, provenance) =
+            merge_override_levels(&all, query.route_id.as_deref(), query.flight_id);
         Ok(crate::api::OverrideResolveResponse {
             flight_id: query.flight_id,
             route_id: query.route_id,

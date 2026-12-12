@@ -165,7 +165,10 @@ const FLIGHT_COLUMNS: &str = "id, flight_number, departure_date, departure_airpo
 
 fn row_to_flight(row: &FlightRow) -> Result<FlightData, StoreError> {
     let obj = row.total_seats.as_object().ok_or_else(|| {
-        StoreError::Internal(format!("flight {} total_seats is not a JSON object", row.id))
+        StoreError::Internal(format!(
+            "flight {} total_seats is not a JSON object",
+            row.id
+        ))
     })?;
     let mut total_seats = BTreeMap::new();
     for (cabin, value) in obj {
@@ -662,7 +665,15 @@ impl PostgresStore {
                 "hold_id": hold_id.to_string(),
                 "timestamp": outbox_value(&now, "timestamp")?,
             });
-            emit_outbox_tx(tx, "hold", *hold_id, "inventory.hold.expired", "hold.expired", &payload).await?;
+            emit_outbox_tx(
+                tx,
+                "hold",
+                *hold_id,
+                "inventory.hold.expired",
+                "hold.expired",
+                &payload,
+            )
+            .await?;
         }
         Ok(expired)
     }
@@ -774,9 +785,8 @@ impl PostgresStore {
         let mut by_cabin: BTreeMap<String, Accumulator> = BTreeMap::new();
         for row in &rows {
             let entry = by_cabin.entry(row.cabin.clone()).or_default();
-            let committed = u32_of(row.blocked_seats)?
-                + u32_of(row.hold_seats)?
-                + u32_of(row.confirmed_seats)?;
+            let committed =
+                u32_of(row.blocked_seats)? + u32_of(row.hold_seats)? + u32_of(row.confirmed_seats)?;
             entry.committed += committed;
             if row.record_type == "pool" {
                 entry.pool_capacity += u32_of(row.total_capacity)?;
@@ -1051,8 +1061,15 @@ impl InventoryStore for PostgresStore {
             "expires_at": outbox_value(&hold.expires_at, "expires_at")?,
             "timestamp": outbox_value(&now, "timestamp")?,
         });
-        emit_outbox_tx(&mut tx, "hold", hold.id, "inventory.hold.created", "hold.created", &created_payload)
-            .await?;
+        emit_outbox_tx(
+            &mut tx,
+            "hold",
+            hold.id,
+            "inventory.hold.created",
+            "hold.created",
+            &created_payload,
+        )
+        .await?;
 
         tx.commit()
             .await
@@ -1307,11 +1324,13 @@ impl InventoryStore for PostgresStore {
         }
         self.write_back(&mut tx, &world, &snapshot).await?;
 
-        sqlx::query("UPDATE seat_holds SET status = 'released', last_updated = now() WHERE id = $1")
-            .bind(hold_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        sqlx::query(
+            "UPDATE seat_holds SET status = 'released', last_updated = now() WHERE id = $1",
+        )
+        .bind(hold_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
 
         tx.commit()
             .await
@@ -1732,7 +1751,11 @@ impl InventoryStore for PostgresStore {
         }
         record_change!("flight_number", old.flight_number, req.flight_number);
         record_change!("departure_date", old.departure_date, req.departure_date);
-        record_change!("departure_airport", old.departure_airport, req.departure_airport);
+        record_change!(
+            "departure_airport",
+            old.departure_airport,
+            req.departure_airport
+        );
         record_change!("arrival_airport", old.arrival_airport, req.arrival_airport);
         record_change!("departure_time", old.departure_time, req.departure_time);
         record_change!("arrival_time", old.arrival_time, req.arrival_time);
@@ -1999,9 +2022,7 @@ impl PostgresStore {
         )
         .fetch_all(&mut *tx)
         .await
-        .map_err(|e| {
-            StoreError::Internal(format!("load ancillary products failed: {e}"))
-        })?;
+        .map_err(|e| StoreError::Internal(format!("load ancillary products failed: {e}")))?;
 
         for cabin in cabins {
             for product in &products {
@@ -2360,7 +2381,11 @@ impl PostgresStore {
         }
         record_change!("flight_number", old.flight_number, req.flight_number);
         record_change!("departure_date", old.departure_date, req.departure_date);
-        record_change!("departure_airport", old.departure_airport, req.departure_airport);
+        record_change!(
+            "departure_airport",
+            old.departure_airport,
+            req.departure_airport
+        );
         record_change!("arrival_airport", old.arrival_airport, req.arrival_airport);
         record_change!("departure_time", old.departure_time, req.departure_time);
         record_change!("arrival_time", old.arrival_time, req.arrival_time);
