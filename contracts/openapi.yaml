@@ -1,0 +1,2463 @@
+openapi: 3.0.3
+info:
+  title: AI Native Airline Inventory API
+  version: 2.0.0
+  description: |
+    OpenAPI 3.0 contract for the AI Native Airline Product Management & Stockkeeper System
+    (RBD-less inventory, PRD v2.0).
+
+    Source of truth: `prd/airline_rbd_less_inventory_prd.md` §8.3 (endpoints), §5 (entities),
+    §3.2 (inventory/O&D/holds/rules), §3.6 (guardrails), §3.7 (AI Native agent, Phase 2).
+
+    Conventions:
+    - Authentication: OAuth 2.0 + JWT (`Authorization: Bearer`), short-lived access tokens (PRD §9.1.1).
+    - Pagination: cursor-based (`cursor` / `limit` query params; `next_cursor` in responses).
+    - Versioning: URL path versioning (`/v1/`).
+    - `x-phase: 1` = MVP; `x-phase: 2` = Phase 2 (specified now, built later — PRD §14.4 D23).
+    - All inventory mutations are transactional and enforce the invariants
+      `Σ buckets + pool ≤ cabin_total` and `available ≥ confirmed + active holds` (PRD §3.2.1, §3.6).
+  contact:
+    name: AI Native Airline Inventory Project
+servers:
+  - url: https://api.airline.com
+    description: Production (placeholder)
+  - url: http://localhost:8080
+    description: Local development
+security:
+  - bearerAuth: []
+tags:
+  - name: products
+    description: Product catalog management (PRD §3.1)
+  - name: flights
+    description: Flight schedule management (PRD §3.2.5, §4.6.9)
+  - name: inventory
+    description: Availability, guardrails (PRD §3.2, §3.6)
+  - name: rules
+    description: Unified rule engine — inventory + pricing domains (PRD §3.2.3)
+  - name: od
+    description: O&D control layer — allocation limits and nesting rules (PRD §3.2.4)
+  - name: holds
+    description: Seat holds with TTL (PRD §3.2.5)
+  - name: offers
+    description: Offer construction and pricing (PRD §3.3)
+  - name: orders
+    description: Order lifecycle and servicing (PRD §3.4)
+  - name: payments
+    description: Mock payment boundary — clearly non-production (PRD §14.4 D8)
+  - name: forecasts
+    description: Demand forecasts, leg and O&D (PRD §3.5, §6.2)
+  - name: ai
+    description: AI recommendations and guardrail actions (PRD §3.6)
+  - name: agent
+    description: AI Native agent chat — Phase 2 (PRD §3.7)
+  - name: admin-llm
+    description: LLM provider/model registry and routing — Phase 2 (PRD §4.6.11)
+paths:
+  /v1/products:
+    get:
+      tags: [products]
+      x-phase: 1
+      summary: List products
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [fare, ancillary, bundle, service]
+      responses:
+        '200':
+          description: Product page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [products]
+      x-phase: 1
+      summary: Create product
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/products/{productId}:
+    get:
+      tags: [products]
+      x-phase: 1
+      summary: Get product
+      parameters:
+        - $ref: '#/components/parameters/ProductId'
+      responses:
+        '200':
+          description: Product
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [products]
+      x-phase: 1
+      summary: Update product
+      parameters:
+        - $ref: '#/components/parameters/ProductId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductCreate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    delete:
+      tags: [products]
+      x-phase: 1
+      summary: Delete product (soft delete)
+      parameters:
+        - $ref: '#/components/parameters/ProductId'
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/flights:
+    get:
+      tags: [flights]
+      x-phase: 1
+      summary: List flights
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: date_from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [scheduled, active, completed, cancelled]
+      responses:
+        '200':
+          description: Flight page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FlightPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [flights]
+      x-phase: 1
+      summary: Create flight
+      description: Creates the flight leg and opens Model C inventory records (buckets + pool) for each cabin (PRD §3.2.1, §3.2.5).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FlightCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Flight'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/flights/{flightId}:
+    get:
+      tags: [flights]
+      x-phase: 1
+      summary: Get flight
+      parameters:
+        - $ref: '#/components/parameters/FlightId'
+      responses:
+        '200':
+          description: Flight
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Flight'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [flights]
+      x-phase: 1
+      summary: Update flight (schedule change)
+      description: Schedule changes trigger inventory recalculation and involuntary-servicing notifications for affected orders (PRD §3.4.2).
+      parameters:
+        - $ref: '#/components/parameters/FlightId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FlightCreate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Flight'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/flights/{flightId}/equipment-swap:
+    post:
+      tags: [flights]
+      x-phase: 1
+      summary: Equipment swap
+      description: |
+        Re-derives cabin capacities for the flight and re-validates the inventory invariant
+        `Σ buckets + pool ≤ cabin_total` per cabin. Fails with 422 if existing records would
+        violate the invariant (operator must adjust buckets/pool first).
+      parameters:
+        - $ref: '#/components/parameters/FlightId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EquipmentSwapRequest'
+      responses:
+        '200':
+          description: Swap result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EquipmentSwapResult'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Invariant violation — swap rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EquipmentSwapResult'
+  /v1/inventory/availability:
+    post:
+      tags: [inventory]
+      x-phase: 1
+      summary: Check availability (RBD-less)
+      description: |
+        Single-leg or multi-leg (O&D) availability check. For multi-leg itineraries the result is
+        the minimum of constrained availability across all legs (O&D control layer, PRD §3.2.4).
+        Product-to-inventory matching uses hierarchical fallback: most-specific attribute combo →
+        less-specific → cabin overflow pool (PRD §3.2.2).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AvailabilityRequest'
+      responses:
+        '200':
+          description: Availability result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AvailabilityResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/inventory/guardrails:
+    get:
+      tags: [inventory]
+      x-phase: 1
+      summary: List guardrail configuration
+      responses:
+        '200':
+          description: Guardrail configs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/GuardrailConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [inventory]
+      x-phase: 1
+      summary: Upsert guardrail configuration
+      description: Bulk upsert keyed by id; new entries are created when id is absent. Scope types network/flight/cabin/bucket (PRD §3.6).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/GuardrailConfigUpdate'
+      responses:
+        '200':
+          description: Updated configs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/GuardrailConfig'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/rules:
+    get:
+      tags: [rules]
+      x-phase: 1
+      summary: List rules (domain-scoped)
+      parameters:
+        - name: domain
+          in: query
+          required: true
+          description: Rule domain discriminator (PRD §3.2.3, §5.2.5)
+          schema:
+            type: string
+            enum: [inventory, pricing]
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Rule page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RulePage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+    post:
+      tags: [rules]
+      x-phase: 1
+      summary: Create rule
+      description: |
+        Conditions and actions are structured JSON over the fixed condition/action vocabulary and
+        are validated against the rule JSON Schema on save; unknown vocabulary is rejected with 422.
+        Use the preview endpoint behavior (response field `affected_preview`) to show affected
+        flights / O&D pairs before activation.
+      parameters:
+        - name: domain
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [inventory, pricing]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rule'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          description: JSON Schema validation failure (unknown vocabulary)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/rules/{ruleId}:
+    get:
+      tags: [rules]
+      x-phase: 1
+      summary: Get rule
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      responses:
+        '200':
+          description: Rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rule'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [rules]
+      x-phase: 1
+      summary: Update rule
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleCreate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rule'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: JSON Schema validation failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [rules]
+      x-phase: 1
+      summary: Delete rule
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/od/allocations:
+    get:
+      tags: [od]
+      x-phase: 1
+      summary: List O&D allocation limits
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: od_pair_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Allocation page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ODAllocationPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [od]
+      x-phase: 1
+      summary: Create O&D allocation limit
+      description: RM-set limit with effective dates; AI-recommended adjustments apply through the same §3.6 guardrails (PRD §3.2.4, §14.4 D19).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ODAllocationCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ODAllocation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/od/allocations/{allocationId}:
+    get:
+      tags: [od]
+      x-phase: 1
+      summary: Get O&D allocation limit
+      parameters:
+        - $ref: '#/components/parameters/AllocationId'
+      responses:
+        '200':
+          description: Allocation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ODAllocation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [od]
+      x-phase: 1
+      summary: Update O&D allocation limit
+      parameters:
+        - $ref: '#/components/parameters/AllocationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ODAllocationCreate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ODAllocation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/holds:
+    get:
+      tags: [holds]
+      x-phase: 1
+      summary: List seat holds
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, confirmed, expired, released]
+        - name: flight_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Hold page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeatHoldPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [holds]
+      x-phase: 1
+      summary: Create seat hold
+      description: |
+        Called on offer acceptance. Creates a Redis-backed hold with TTL (~20 minutes) and
+        decrements `hold_seats` on the referenced inventory records inside a transaction
+        (PRD §3.2.5, §14.4 D8). Auto-releases on expiry (`inventory.hold.expired`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HoldCreateRequest'
+      responses:
+        '201':
+          description: Hold created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeatHold'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Insufficient availability on one or more legs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/holds/{holdId}:
+    get:
+      tags: [holds]
+      x-phase: 1
+      summary: Get hold status
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+      responses:
+        '200':
+          description: Hold
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeatHold'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/offers:
+    post:
+      tags: [offers]
+      x-phase: 1
+      summary: Create offer
+      description: |
+        Single-leg or multi-leg (O&D) offer construction. Pricing = catalog base price +
+        pricing-rule adjustments (same engine as inventory, `domain=pricing`). Offer construction
+        consumes O&D control-layer limits (PRD §3.3).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OfferCreateRequest'
+      responses:
+        '201':
+          description: Offer created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Offer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/offers/{offerId}:
+    get:
+      tags: [offers]
+      x-phase: 1
+      summary: Get offer
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      responses:
+        '200':
+          description: Offer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Offer'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [offers]
+      x-phase: 1
+      summary: Update offer (servicing within validity)
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OfferCreateRequest'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Offer'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/orders:
+    post:
+      tags: [orders]
+      x-phase: 1
+      summary: Create order (confirms hold)
+      description: |
+        Converts an accepted offer's seat hold into an order (`created`, hold active).
+        Multi-leg orders decrement all legs atomically (PRD §3.2.4, §3.4).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderCreateRequest'
+      responses:
+        '201':
+          description: Order created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Hold expired or already confirmed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/orders/{orderId}:
+    get:
+      tags: [orders]
+      x-phase: 1
+      summary: Get order
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [orders]
+      x-phase: 1
+      summary: Servicing action on order
+      description: |
+        Rebooking, date change, cabin upgrade, cancellation, refund, add ancillary.
+        Servicing on connecting itineraries adjusts all legs atomically (PRD §3.4.2).
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderServicingRequest'
+      responses:
+        '200':
+          description: Updated order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/payments/mock/authorize:
+    post:
+      tags: [payments]
+      x-phase: 1
+      summary: Mock payment authorization (non-production)
+      description: |
+        Clearly non-production stand-in for a real payment gateway; the interface is stable so a
+        real gateway slots in later (PRD §14.4 D8). Transitions order
+        `created → payment_authorized → ticketed`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MockPaymentRequest'
+      responses:
+        '200':
+          description: Authorization result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MockPaymentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/forecasts:
+    get:
+      tags: [forecasts]
+      x-phase: 1
+      summary: Leg/cabin demand forecasts
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: flight_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: date_from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Forecast page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ForecastPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/od-forecasts:
+    get:
+      tags: [forecasts]
+      x-phase: 1
+      summary: O&D pair demand forecasts
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: origin
+          in: query
+          schema:
+            type: string
+        - name: destination
+          in: query
+          schema:
+            type: string
+        - name: date_from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: O&D forecast page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ODForecastPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/ai/recommendations:
+    get:
+      tags: [ai]
+      x-phase: 1
+      summary: List AI recommendations
+      description: Recommendations emitted by the AI/ML service (Python). The Inventory Service is the sole writer and applies them only within §3.6 guardrails.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, auto_applied, approved, rejected, rolled_back]
+      responses:
+        '200':
+          description: Recommendation page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIRecommendationPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/ai/recommendations/{recommendationId}/approve:
+    post:
+      tags: [ai]
+      x-phase: 1
+      summary: Approve escalated recommendation
+      parameters:
+        - $ref: '#/components/parameters/RecommendationId'
+      responses:
+        '200':
+          description: Approved recommendation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIRecommendation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Recommendation no longer pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/ai/recommendations/{recommendationId}/reject:
+    post:
+      tags: [ai]
+      x-phase: 1
+      summary: Reject recommendation
+      parameters:
+        - $ref: '#/components/parameters/RecommendationId'
+      responses:
+        '200':
+          description: Rejected recommendation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIRecommendation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/ai/recommendations/{recommendationId}/rollback:
+    post:
+      tags: [ai]
+      x-phase: 1
+      summary: One-click rollback of an applied change
+      description: Guardrail control 5 — restores `before_state` for the recorded change (PRD §3.6).
+      parameters:
+        - $ref: '#/components/parameters/RecommendationId'
+      responses:
+        '200':
+          description: Rolled-back recommendation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIRecommendation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Only auto_applied/approved recommendations can be rolled back
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/agent/chat:
+    post:
+      tags: [agent]
+      x-phase: 2
+      summary: Agent chat (SSE stream)
+      description: |
+        AI Native agent chat with tool calling (PRD §3.7, §14.4 D20/D22). Response is a
+        `text/event-stream` of `AgentChatEvent` objects. The Agent Service calls core services
+        through the API Gateway using the acting user's JWT; RBAC/guardrails enforce exactly as
+        if the user clicked the UI. The agent is never a second inventory writer and never
+        exceeds the caller's role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentChatRequest'
+      responses:
+        '200':
+          description: SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/AgentChatEvent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: Per-user chat rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/agent/sessions:
+    get:
+      tags: [agent]
+      x-phase: 2
+      summary: List chat sessions
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Session page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatSessionPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/agent/sessions/{sessionId}:
+    get:
+      tags: [agent]
+      x-phase: 2
+      summary: Get session with message history
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Session with messages
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatSessionDetail'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [agent]
+      x-phase: 2
+      summary: Delete session
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/admin/llm/providers:
+    get:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: List LLM providers
+      description: RBAC `admin` only. Credential fields are secret-store references; keys never reach the frontend.
+      responses:
+        '200':
+          description: Providers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LlmProvider'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: Register LLM provider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LlmProviderCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LlmProvider'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/admin/llm/models:
+    get:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: List LLM models
+      parameters:
+        - name: provider_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Models
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LlmModel'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: Register model / run connectivity test + latency probe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LlmModelCreate'
+      responses:
+        '201':
+          description: Created (with validation probe result)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LlmModel'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/admin/llm/routing:
+    get:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: List model routing config
+      responses:
+        '200':
+          description: Routing entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ModelRouting'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: Upsert routing (use case → provider/model + fallback chain)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelRoutingCreate'
+      responses:
+        '200':
+          description: Updated routing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelRouting'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/admin/llm/validation/runs:
+    get:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: List golden-prompt validation runs
+      parameters:
+        - name: model_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Validation runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ValidationRun'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [admin-llm]
+      x-phase: 2
+      summary: Run golden-prompt validation suite
+      description: Asserts tool-call correctness, JSON-schema compliance, and safety checks; stores pass/fail history per model version (PRD §14.4 D21).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model_id]
+              properties:
+                model_id:
+                  type: string
+                  format: uuid
+                suite_version:
+                  type: string
+      responses:
+        '201':
+          description: Run recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationRun'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque pagination cursor
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    ProductId:
+      name: productId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    FlightId:
+      name: flightId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RuleId:
+      name: ruleId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    AllocationId:
+      name: allocationId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    HoldId:
+      name: holdId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    OfferId:
+      name: offerId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RecommendationId:
+      name: recommendationId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid JWT
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Insufficient RBAC role
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Version conflict (optimistic locking) or state conflict
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+    Product:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+          example: ECON-FLEX
+        name:
+          type: string
+        category:
+          type: string
+          enum: [fare, ancillary, bundle, service]
+        description:
+          type: string
+        attributes:
+          type: object
+          additionalProperties: true
+        base_price:
+          type: number
+          format: double
+        currency:
+          type: string
+          example: USD
+        lifecycle:
+          type: string
+          enum: [draft, active, deprecated, retired]
+          description: Stored lifecycle state (decision Q19); replaces the legacy is_active boolean (migration 0005)
+        version:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+          format: uuid
+    ProductCreate:
+      type: object
+      required: [code, name, category]
+      properties:
+        code:
+          type: string
+        name:
+          type: string
+        category:
+          type: string
+          enum: [fare, ancillary, bundle, service]
+        description:
+          type: string
+        attributes:
+          type: object
+          additionalProperties: true
+        base_price:
+          type: number
+          format: double
+        currency:
+          type: string
+        capacity_cap:
+          type: integer
+          nullable: true
+          description: Count-based capacity cap for ancillaries (bags/meals/lounge per flight × cabin); null for fares (PRD §3.1.1)
+        version:
+          type: integer
+          description: Required on update (optimistic locking)
+    ProductPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+        next_cursor:
+          type: string
+          nullable: true
+    Flight:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        flight_number:
+          type: string
+          example: AX100
+        departure_date:
+          type: string
+          format: date
+        departure_airport:
+          type: string
+          example: DEN
+        arrival_airport:
+          type: string
+          example: LAX
+        departure_time:
+          type: string
+          format: time
+        arrival_time:
+          type: string
+          format: time
+        aircraft_type:
+          type: string
+          example: A321neo
+        total_seats:
+          type: object
+          additionalProperties:
+            type: integer
+          description: 'Seat count by cabin, e.g. {"Y": 176, "W": 12, "C": 12}'
+        status:
+          type: string
+          enum: [scheduled, active, completed, cancelled]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    FlightCreate:
+      type: object
+      # N2 alignment: arrival_time and total_seats are NOT NULL columns and
+      # opening Model C inventory requires the cabin map, so the API rejects
+      # requests that omit them (400 invalid_request) — they belong in the
+      # required list.
+      required: [flight_number, departure_date, departure_airport, arrival_airport, departure_time, arrival_time, aircraft_type, total_seats]
+      properties:
+        flight_number:
+          type: string
+        departure_date:
+          type: string
+          format: date
+        departure_airport:
+          type: string
+        arrival_airport:
+          type: string
+        departure_time:
+          type: string
+          format: time
+        arrival_time:
+          type: string
+          format: time
+        aircraft_type:
+          type: string
+        total_seats:
+          type: object
+          additionalProperties:
+            type: integer
+    FlightPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Flight'
+        next_cursor:
+          type: string
+          nullable: true
+    EquipmentSwapRequest:
+      type: object
+      required: [aircraft_type, total_seats]
+      properties:
+        aircraft_type:
+          type: string
+        total_seats:
+          type: object
+          additionalProperties:
+            type: integer
+        reason:
+          type: string
+    EquipmentSwapResult:
+      type: object
+      properties:
+        applied:
+          type: boolean
+        invariant_violations:
+          type: array
+          items:
+            type: object
+            properties:
+              cabin:
+                type: string
+              bucket_sum_plus_pool:
+                type: integer
+              new_cabin_total:
+                type: integer
+              message:
+                type: string
+        recalculated_flights:
+          type: integer
+    InventoryRecord:
+      type: object
+      description: Model C inventory record — attribute bucket or cabin overflow pool (PRD §3.2.1, §5.2.4)
+      properties:
+        cabin:
+          type: string
+          example: Y
+        id:
+          type: string
+          format: uuid
+        flight_id:
+          type: string
+          format: uuid
+        record_type:
+          type: string
+          enum: [bucket, pool]
+        attribute_combination:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: Null for pool records
+        total_capacity:
+          type: integer
+        available_seats:
+          type: integer
+        hold_seats:
+          type: integer
+        blocked_seats:
+          type: integer
+        confirmed_seats:
+          type: integer
+          description: Confirmed bookings against this record; floor invariant holds blocked + holds + confirmed ≤ capacity
+        last_updated:
+          type: string
+          format: date-time
+        version:
+          type: integer
+    AvailabilityRequest:
+      type: object
+      required: [itinerary]
+      properties:
+        itinerary:
+          type: array
+          minItems: 1
+          description: One entry per leg; multi-leg entries produce O&D-aware availability
+          items:
+            type: object
+            required: [flight_id]
+            properties:
+              flight_id:
+                type: string
+                format: uuid
+              cabin:
+                type: string
+              attributes:
+                type: object
+                additionalProperties:
+                  type: string
+                description: Attribute filter for availability matching (hierarchical fallback, PRD §3.2.2)
+              od_pair_id:
+                type: string
+                format: uuid
+                nullable: true
+        include_holds:
+          type: boolean
+          default: false
+    LegAvailability:
+      type: object
+      properties:
+        flight_id:
+          type: string
+          format: uuid
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/InventoryRecord'
+        od_constrained_available:
+          type: integer
+          nullable: true
+          description: Availability after O&D allocation limits for this leg within the itinerary context
+    AvailabilityResponse:
+      type: object
+      properties:
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegAvailability'
+        itinerary_available:
+          type: integer
+          description: Minimum of constrained availability across all legs (O&D control layer)
+    GuardrailConfig:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        scope_type:
+          type: string
+          enum: [network, flight, cabin, bucket]
+        scope_ref:
+          type: string
+          format: uuid
+          nullable: true
+        capacity_cap_pct:
+          type: integer
+          description: Max % of cabin capacity per AI adjustment (guardrail 1)
+        rate_limit_minutes:
+          type: integer
+          description: Min minutes between auto-adjustments (guardrail 3)
+        lock_state:
+          type: string
+          enum: [unlocked, locked]
+        locked_by:
+          type: string
+          format: uuid
+          nullable: true
+        circuit_breaker_threshold:
+          type: object
+          additionalProperties: true
+    GuardrailConfigUpdate:
+      allOf:
+        - $ref: '#/components/schemas/GuardrailConfig'
+        - type: object
+          properties:
+            id:
+              type: string
+              format: uuid
+              nullable: true
+              description: Absent/null on create
+    Rule:
+      type: object
+      description: Unified rule with domain discriminator — one engine, one UI, one audit trail (PRD §3.2.3, §5.2.5)
+      properties:
+        id:
+          type: string
+          format: uuid
+        domain:
+          type: string
+          enum: [inventory, pricing]
+        name:
+          type: string
+        priority:
+          type: integer
+        conditions:
+          type: object
+          additionalProperties: true
+          description: Structured conditions over the fixed vocabulary (time window, advance purchase, DOW, cabin, O&D pair, segment, channel)
+        actions:
+          type: object
+          additionalProperties: true
+          description: Structured actions (open/close/modify allocation; set price modifier)
+        scope:
+          type: string
+          enum: [flight, route, network, od_pair, customer_segment]
+        effective_from:
+          type: string
+          format: date-time
+        effective_to:
+          type: string
+          format: date-time
+        is_active:
+          type: boolean
+    RuleCreate:
+      type: object
+      required: [domain, name, priority, conditions, actions, scope]
+      properties:
+        domain:
+          type: string
+          enum: [inventory, pricing]
+        name:
+          type: string
+        priority:
+          type: integer
+        conditions:
+          type: object
+          additionalProperties: true
+        actions:
+          type: object
+          additionalProperties: true
+        scope:
+          type: string
+          enum: [flight, route, network, od_pair, customer_segment]
+        effective_from:
+          type: string
+          format: date-time
+        effective_to:
+          type: string
+          format: date-time
+        is_active:
+          type: boolean
+          default: true
+    RulePage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rule'
+        next_cursor:
+          type: string
+          nullable: true
+    ODPair:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        origin:
+          type: string
+        destination:
+          type: string
+        via_legs:
+          type: array
+          items:
+            type: string
+          description: Ordered leg pattern, e.g. ["ABQ-DEN", "DEN-LAS"]
+        is_active:
+          type: boolean
+    ODAllocation:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        od_pair_id:
+          type: string
+          format: uuid
+        leg_id:
+          type: string
+          format: uuid
+        cabin:
+          type: string
+        allocation_limit:
+          type: integer
+        nesting_rule:
+          type: object
+          additionalProperties: true
+        effective_from:
+          type: string
+          format: date-time
+        effective_to:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+          format: uuid
+          description: RM user or AI recommendation reference
+        version:
+          type: integer
+    ODAllocationCreate:
+      type: object
+      required: [od_pair_id, leg_id, cabin, allocation_limit]
+      properties:
+        od_pair_id:
+          type: string
+          format: uuid
+        leg_id:
+          type: string
+          format: uuid
+        cabin:
+          type: string
+        allocation_limit:
+          type: integer
+        nesting_rule:
+          type: object
+          additionalProperties: true
+        effective_from:
+          type: string
+          format: date-time
+        effective_to:
+          type: string
+          format: date-time
+        version:
+          type: integer
+          description: Required on update (optimistic locking)
+    ODAllocationPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ODAllocation'
+        next_cursor:
+          type: string
+          nullable: true
+    SeatHold:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        flight_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        cabin:
+          type: string
+        inventory_record_ref:
+          type: array
+          items:
+            type: object
+            properties:
+              flight_id:
+                type: string
+                format: uuid
+              inventory_record_id:
+                type: string
+                format: uuid
+        seats:
+          type: integer
+        expires_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [active, confirmed, expired, released]
+        created_by_order:
+          type: string
+          format: uuid
+          nullable: true
+    HoldCreateRequest:
+      type: object
+      required: [legs, seats]
+      properties:
+        offer_id:
+          type: string
+          format: uuid
+        legs:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [flight_id, cabin]
+            properties:
+              flight_id:
+                type: string
+                format: uuid
+              cabin:
+                type: string
+              attributes:
+                type: object
+                additionalProperties:
+                  type: string
+                description: Attribute filter resolved via hierarchical fallback to the cabin pool
+        seats:
+          type: integer
+          minimum: 1
+        ttl_minutes:
+          type: integer
+          default: 20
+    SeatHoldPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SeatHold'
+        next_cursor:
+          type: string
+          nullable: true
+    Offer:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        offer_id:
+          type: string
+          description: IATA ONE Order offer ID
+        customer_id:
+          type: string
+          format: uuid
+        shopping_session_id:
+          type: string
+          format: uuid
+        total_price:
+          type: number
+          format: double
+        currency:
+          type: string
+        components:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Offer components (flight legs, ancillaries) — ONE Order semantic structure
+        validity_expires_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [draft, active, accepted, expired, revoked]
+        created_at:
+          type: string
+          format: date-time
+        ai_personalization_score:
+          type: number
+          format: double
+    OfferCreateRequest:
+      type: object
+      required: [customer_id, itinerary]
+      properties:
+        customer_id:
+          type: string
+          format: uuid
+        shopping_session_id:
+          type: string
+          format: uuid
+        itinerary:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [flight_id, cabin]
+            properties:
+              flight_id:
+                type: string
+                format: uuid
+              cabin:
+                type: string
+        ancillaries:
+          type: array
+          items:
+            type: object
+            required: [product_id, quantity]
+            properties:
+              product_id:
+                type: string
+                format: uuid
+              quantity:
+                type: integer
+                minimum: 1
+        personalization_context:
+          type: object
+          additionalProperties: true
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          description: IATA ONE Order order ID
+        offer_id:
+          type: string
+          format: uuid
+        hold_id:
+          type: string
+          format: uuid
+        itinerary_legs:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Ordered legs (1..n) with per-leg cabin/attribute references
+        customer_id:
+          type: string
+          format: uuid
+        passengers:
+          type: array
+          items:
+            $ref: '#/components/schemas/Passenger'
+        total_amount:
+          type: number
+          format: double
+        currency:
+          type: string
+        status:
+          type: string
+          enum: [created, payment_authorized, ticketed, checked_in, boarded, flown, cancelled, refunded]
+        payment_status:
+          type: string
+          enum: [pending, authorized, paid, failed, refunded]
+        ticket_number:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    Passenger:
+      type: object
+      properties:
+        first_name:
+          type: string
+        last_name:
+          type: string
+        date_of_birth:
+          type: string
+          format: date
+        document_type:
+          type: string
+        document_number:
+          type: string
+          description: Field-level encrypted at rest (PRD §9.1.2)
+        nationality:
+          type: string
+        loyalty_number:
+          type: string
+        loyalty_tier:
+          type: string
+    OrderCreateRequest:
+      type: object
+      required: [offer_id, hold_id, passengers]
+      properties:
+        offer_id:
+          type: string
+          format: uuid
+        hold_id:
+          type: string
+          format: uuid
+        passengers:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Passenger'
+    OrderServicingRequest:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [rebook, date_change, cabin_upgrade, cancel, refund, add_ancillary]
+        payload:
+          type: object
+          additionalProperties: true
+          description: Action-specific payload; connecting itineraries adjust all legs atomically
+    MockPaymentRequest:
+      type: object
+      required: [order_id, amount, currency]
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        amount:
+          type: number
+          format: double
+        currency:
+          type: string
+        payment_method_ref:
+          type: string
+          description: Tokenized reference only — never raw card data (PCI DSS)
+    MockPaymentResponse:
+      type: object
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        payment_status:
+          type: string
+          enum: [authorized, paid, failed]
+        transaction_ref:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+        notice:
+          type: string
+          description: Non-production mock — real gateway slots in behind this interface (Phase 3)
+    Forecast:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        flight_id:
+          type: string
+          format: uuid
+        forecast_date:
+          type: string
+          format: date
+        cabin:
+          type: string
+        predicted_bookings:
+          type: integer
+        predicted_load_factor:
+          type: number
+          format: double
+        confidence_lower:
+          type: number
+          format: double
+        confidence_upper:
+          type: number
+          format: double
+        model_version:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    ForecastPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Forecast'
+        next_cursor:
+          type: string
+          nullable: true
+    ODForecast:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        origin:
+          type: string
+        destination:
+          type: string
+        departure_date:
+          type: string
+          format: date
+        cabin:
+          type: string
+        predicted_pax:
+          type: integer
+        confidence_lower:
+          type: number
+          format: double
+        confidence_upper:
+          type: number
+          format: double
+        model_version:
+          type: string
+    ODForecastPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ODForecast'
+        next_cursor:
+          type: string
+          nullable: true
+    GuardrailCheck:
+      type: object
+      properties:
+        control:
+          type: string
+          enum: [capacity_cap, floor_invariant, rate_limit, manual_lock, audit_rollback, circuit_breaker]
+        passed:
+          type: boolean
+        detail:
+          type: string
+    AIRecommendation:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        scope:
+          type: object
+          additionalProperties: true
+          description: Flight/bucket/cabin/O&D pair affected
+        proposed_change:
+          type: object
+          additionalProperties: true
+        before_state:
+          type: object
+          additionalProperties: true
+        after_state:
+          type: object
+          additionalProperties: true
+        status:
+          type: string
+          enum: [pending, auto_applied, approved, rejected, rolled_back]
+        guardrail_checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/GuardrailCheck'
+        model_version:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    AIRecommendationPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AIRecommendation'
+        next_cursor:
+          type: string
+          nullable: true
+    AgentChatRequest:
+      type: object
+      required: [session_id, message]
+      properties:
+        session_id:
+          type: string
+          format: uuid
+          description: Existing session, or omit/null to start a new one
+        message:
+          type: string
+        context:
+          type: object
+          additionalProperties: true
+          description: Page context carried by deep links, e.g. flight_id, order_id, rule_id
+    AgentChatEvent:
+      type: object
+      description: One SSE event. `type` discriminates the payload.
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [token, tool_call, tool_result, done, error]
+        message_id:
+          type: string
+          format: uuid
+        content:
+          type: string
+          description: Token text (type=token) or final message (type=done)
+        tool:
+          type: string
+          description: Tool name (type=tool_call/tool_result)
+        tool_args:
+          type: object
+          additionalProperties: true
+          description: Tool arguments — displayed in the transparency panel; PII-minimized
+        tool_result_summary:
+          type: string
+        error:
+          type: string
+    ChatSession:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_message_at:
+          type: string
+          format: date-time
+    ChatSessionPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatSession'
+        next_cursor:
+          type: string
+          nullable: true
+    ChatMessage:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [user, assistant, tool]
+        content:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        token_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        created_at:
+          type: string
+          format: date-time
+    ChatSessionDetail:
+      allOf:
+        - $ref: '#/components/schemas/ChatSession'
+        - type: object
+          properties:
+            messages:
+              type: array
+              items:
+                $ref: '#/components/schemas/ChatMessage'
+    LlmProvider:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        type:
+          type: string
+          enum: [openai_compatible, anthropic, azure_openai, bedrock, vllm, ollama]
+        base_url:
+          type: string
+        credential_ref:
+          type: string
+          description: Secret-store reference (masked); keys never reach the frontend
+        capability_flags:
+          type: object
+          additionalProperties: true
+        is_active:
+          type: boolean
+    LlmProviderCreate:
+      type: object
+      required: [name, type, base_url, credential_ref]
+      properties:
+        name:
+          type: string
+        type:
+          type: string
+          enum: [openai_compatible, anthropic, azure_openai, bedrock, vllm, ollama]
+        base_url:
+          type: string
+        credential_ref:
+          type: string
+        capability_flags:
+          type: object
+          additionalProperties: true
+        is_active:
+          type: boolean
+          default: true
+    LlmModel:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        provider_id:
+          type: string
+          format: uuid
+        model_name:
+          type: string
+        context_window:
+          type: integer
+        supports_tool_calling:
+          type: boolean
+        supports_streaming:
+          type: boolean
+        validation_status:
+          type: string
+          enum: [unvalidated, passing, failing]
+    LlmModelCreate:
+      type: object
+      required: [provider_id, model_name]
+      properties:
+        provider_id:
+          type: string
+          format: uuid
+        model_name:
+          type: string
+        context_window:
+          type: integer
+        supports_tool_calling:
+          type: boolean
+        supports_streaming:
+          type: boolean
+        run_connectivity_test:
+          type: boolean
+          default: true
+    ModelRouting:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        use_case:
+          type: string
+          enum: [chat_agent, explanations, draft_generation, forecast_narrative]
+        provider_id:
+          type: string
+          format: uuid
+        model_id:
+          type: string
+          format: uuid
+        parameters:
+          type: object
+          additionalProperties: true
+        fallback_chain:
+          type: array
+          items:
+            type: object
+            properties:
+              provider_id:
+                type: string
+                format: uuid
+              model_id:
+                type: string
+                format: uuid
+        effective_from:
+          type: string
+          format: date-time
+        effective_to:
+          type: string
+          format: date-time
+    ModelRoutingCreate:
+      type: object
+      required: [use_case, provider_id, model_id]
+      properties:
+        use_case:
+          type: string
+          enum: [chat_agent, explanations, draft_generation, forecast_narrative]
+        provider_id:
+          type: string
+          format: uuid
+        model_id:
+          type: string
+          format: uuid
+        parameters:
+          type: object
+          additionalProperties: true
+        fallback_chain:
+          type: array
+          items:
+            type: object
+            properties:
+              provider_id:
+                type: string
+                format: uuid
+              model_id:
+                type: string
+                format: uuid
+        effective_from:
+          type: string
+          format: date-time
+        effective_to:
+          type: string
+          format: date-time
+    ValidationRun:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        model_id:
+          type: string
+          format: uuid
+        suite_version:
+          type: string
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              prompt_id:
+                type: string
+              tool_call_correct:
+                type: boolean
+              json_schema_compliant:
+                type: boolean
+              safety_passed:
+                type: boolean
+        passed:
+          type: boolean
+        timestamp:
+          type: string
+          format: date-time

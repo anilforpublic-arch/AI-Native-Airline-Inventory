@@ -1,0 +1,13 @@
+[package]
+name = "order-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+offer-core.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true

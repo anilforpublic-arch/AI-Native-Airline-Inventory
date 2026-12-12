@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""
+Factory gate — deterministic verification for a job.
+
+Usage:
+    gate <job-id>              # write round-N/checks.md; exit 0 on PASS, 1 on FAIL
+    gate <job-id> --merge      # same but writes round-N/merge-checks.md
+    gate --hook                # builder SubagentStop hook; exits 2 on FAIL
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+FACTORY = Path(__file__).resolve().parents[1]
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+CHECKS_SCRIPT = FACTORY / "checks.sh"
+BASE_BRANCH = CONFIG["base_branch"]
+PROTECTED = CONFIG.get("protected_paths", [])
+TAIL = 80
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"gate: {msg}\n")
+    sys.exit(code)
+
+
+def git(worktree: Path, *args: str) -> str:
+    out = subprocess.run(
+        ["git", "-C", str(worktree), *args],
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode:
+        die(f"git {' '.join(args)} failed: {out.stderr.strip()}")
+    return out.stdout.strip()
+
+
+def protected_changes(worktree: Path) -> list[str]:
+    diff = git(worktree, "diff", f"origin/{BASE_BRANCH}...HEAD", "--name-status")
+    bad = []
+    for line in diff.splitlines():
+        if not line:
+            continue
+        status, path = line.split("\t", 1)
+        if status == "A":
+            continue
+        for pat in PROTECTED:
+            if Path(path).match(pat):
+                bad.append(path)
+    return bad
+
+
+def run_checks(worktree: Path) -> tuple[int, str, float]:
+    start = time.time()
+    proc = subprocess.run(
+        ["bash", str(CHECKS_SCRIPT)],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+    )
+    elapsed = time.time() - start
+    output = proc.stdout + proc.stderr
+    return proc.returncode, output.strip(), elapsed
+
+
+def load_job(job_id: str) -> dict[str, Any]:
+    path = FACTORY / "jobs" / job_id / "job.json"
+    if not path.exists():
+        die(f"job.json not found: {path}")
+    return json.loads(path.read_text())
+
+
+def round_dir(job_id: str, n: int, merge: bool) -> Path:
+    name = f"round-{n}"
+    if merge:
+        name += "-merge"
+    path = FACTORY / "jobs" / job_id / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def gate(job_id: str, merge: bool = False) -> int:
+    job = load_job(job_id)
+    r = job.get("round")
+    if not r or r < 1:
+        die("gate requires job['round'] >= 1")
+
+    worktree = FACTORY / ".worktrees" / job_id
+    if not worktree.exists():
+        die(f"worktree not found: {worktree}")
+
+    commit = git(worktree, "rev-parse", "HEAD")
+    code, output, elapsed = run_checks(worktree)
+    bad = protected_changes(worktree)
+    protected = bool(bad)
+
+    verdict = "PASS" if code == 0 and not protected else "FAIL"
+    rd = round_dir(job_id, r, merge)
+
+    (rd / "checks.log").write_text(output)
+    md = [
+        f"GATE: {verdict}",
+        f"COMMIT: {commit}",
+        f"ELAPSED: {elapsed:.1f}s",
+        f"EXIT_CODE: {code}",
+        f"PROTECTED_CHANGES: {'yes' if protected else 'no'}",
+    ]
+    if protected:
+        md.append("Protected paths modified:")
+        for p in bad:
+            md.append(f"  - {p}")
+    md.append("")
+    md.append("---")
+    md.append("")
+    md.append("```")
+    tail = "\n".join(output.splitlines()[-TAIL:])
+    md.append(tail)
+    md.append("```")
+
+    (rd / ("merge-checks.md" if merge else "checks.md")).write_text("\n".join(md))
+    return 0 if verdict == "PASS" else 1
+
+
+def hook() -> int:
+    import sys
+
+    event = json.load(sys.stdin)
+    if event.get("stop_hook_active"):
+        return 0
+
+    transcript = event.get("transcript", "")
+    if not transcript:
+        return 0
+
+    first = transcript.strip().splitlines()[0] if transcript.strip() else ""
+    if "Job folder: " not in first:
+        return 0
+
+    job_id = first.split("Job folder: ")[-1].strip().rstrip("/").split("/")[-1]
+    worktree = FACTORY / ".worktrees" / job_id
+    if not worktree.exists():
+        return 0
+
+    code, output, _ = run_checks(worktree)
+    if code == 0:
+        return 0
+
+    sys.stderr.write(output.splitlines()[-40:])
+    sys.stderr.write(
+        "\n[gate] checks failed. Fix the issues above or write STATUS: BLOCKED in build.md if you can't.\n"
+    )
+    return 2
+
+
+def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "--hook":
+        return hook()
+    if len(sys.argv) == 2:
+        return gate(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[2] == "--merge":
+        return gate(sys.argv[1], merge=True)
+    die(__doc__.strip())
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

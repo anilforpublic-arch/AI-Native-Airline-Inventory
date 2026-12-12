@@ -1,0 +1,28 @@
+[package]
+name = "product-service"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "product_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "product-service"
+path = "src/main.rs"
+
+[dependencies]
+product-core.workspace = true
+rules-engine.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "macros", "bigdecimal"] }
+async-trait = "0.1"
+tower.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

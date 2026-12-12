@@ -1,0 +1,126 @@
+{
+  "_meta": {
+    "name": "Aurora Air single-hub seed network",
+    "description": "Deterministic seed fixture for the AI Native Airline Inventory system (PRD §3.2.5, §14.4 D9). Single hub, 20 directional routes, 32 daily legs. Fictional airline for demo/test environments; external schedule import (ERPSpec/OAG) is Phase 2+.",
+    "airline": {
+      "name": "Aurora Air",
+      "iata_code": "AX",
+      "entity": "single airline entity",
+      "base_currency": "USD",
+      "hub": "DEN"
+    },
+    "determinism": "Fully deterministic: fixed anchor_date and fixed expansion rules; no random elements. Flight IDs derive from flight_number + date via id_scheme.",
+    "notes": [
+      "Times are local airport times; timezone/DST handling is out of scope for the fixture.",
+      "Bucket splits below are seed suggestions only — RM edits via UI and AI recommends under §3.6 guardrails (PRD §14.4 D19).",
+      "OD allocation defaults here are examples; unset pairs/legs/cabins default to unconstrained (limit = leg capacity)."
+    ]
+  },
+  "expansion": {
+    "anchor_date": "2027-01-01",
+    "days": 90,
+    "id_scheme": "FLT-{flight_number}-{yyyymmdd}",
+    "example_ids_for_day_0": ["FLT-AX100-20270101", "FLT-AX101-20270101", "FLT-AX200-20270101", "FLT-AX231-20270101"]
+  },
+  "airports": [
+    { "iata": "DEN", "city": "Denver", "name": "Denver International", "hub": true },
+    { "iata": "LAX", "city": "Los Angeles", "name": "Los Angeles International", "hub": false },
+    { "iata": "SFO", "city": "San Francisco", "name": "San Francisco International", "hub": false },
+    { "iata": "SEA", "city": "Seattle", "name": "Seattle-Tacoma International", "hub": false },
+    { "iata": "LAS", "city": "Las Vegas", "name": "Harry Reid International", "hub": false },
+    { "iata": "PHX", "city": "Phoenix", "name": "Phoenix Sky Harbor International", "hub": false },
+    { "iata": "ORD", "city": "Chicago", "name": "Chicago O'Hare International", "hub": false },
+    { "iata": "ABQ", "city": "Albuquerque", "name": "Albuquerque Sunport", "hub": false },
+    { "iata": "COS", "city": "Colorado Springs", "name": "Colorado Springs Airport", "hub": false },
+    { "iata": "SLC", "city": "Salt Lake City", "name": "Salt Lake City International", "hub": false },
+    { "iata": "ELP", "city": "El Paso", "name": "El Paso International", "hub": false }
+  ],
+  "fleet": [
+    {
+      "aircraft_type": "A321neo",
+      "cabins": { "Y": 176, "W": 12, "C": 12 },
+      "total_seats": 200,
+      "use": "trunk routes"
+    },
+    {
+      "aircraft_type": "E175",
+      "cabins": { "Y": 76, "C": 8 },
+      "total_seats": 84,
+      "use": "regional routes"
+    }
+  ],
+  "routes": [
+    { "route_id": "DEN-LAX", "origin": "DEN", "destination": "LAX", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 165, "departures": ["07:00", "17:30"], "flight_numbers": ["AX100", "AX102"] },
+    { "route_id": "LAX-DEN", "origin": "LAX", "destination": "DEN", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 165, "departures": ["09:15", "19:45"], "flight_numbers": ["AX101", "AX103"] },
+    { "route_id": "DEN-SFO", "origin": "DEN", "destination": "SFO", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 170, "departures": ["07:00", "17:30"], "flight_numbers": ["AX110", "AX112"] },
+    { "route_id": "SFO-DEN", "origin": "SFO", "destination": "DEN", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 170, "departures": ["09:15", "19:45"], "flight_numbers": ["AX111", "AX113"] },
+    { "route_id": "DEN-SEA", "origin": "DEN", "destination": "SEA", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 160, "departures": ["07:00", "17:30"], "flight_numbers": ["AX120", "AX122"] },
+    { "route_id": "SEA-DEN", "origin": "SEA", "destination": "DEN", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 160, "departures": ["09:15", "19:45"], "flight_numbers": ["AX121", "AX123"] },
+    { "route_id": "DEN-LAS", "origin": "DEN", "destination": "LAS", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 105, "departures": ["07:00", "17:30"], "flight_numbers": ["AX130", "AX132"] },
+    { "route_id": "LAS-DEN", "origin": "LAS", "destination": "DEN", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 105, "departures": ["09:15", "19:45"], "flight_numbers": ["AX131", "AX133"] },
+    { "route_id": "DEN-PHX", "origin": "DEN", "destination": "PHX", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 100, "departures": ["07:00", "17:30"], "flight_numbers": ["AX140", "AX142"] },
+    { "route_id": "PHX-DEN", "origin": "PHX", "destination": "DEN", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 100, "departures": ["09:15", "19:45"], "flight_numbers": ["AX141", "AX143"] },
+    { "route_id": "DEN-ORD", "origin": "DEN", "destination": "ORD", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 155, "departures": ["07:00", "17:30"], "flight_numbers": ["AX150", "AX152"] },
+    { "route_id": "ORD-DEN", "origin": "ORD", "destination": "DEN", "aircraft_type": "A321neo", "freq_per_day": 2, "duration_minutes": 155, "departures": ["09:15", "19:45"], "flight_numbers": ["AX151", "AX153"] },
+    { "route_id": "DEN-ABQ", "origin": "DEN", "destination": "ABQ", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 80, "departures": ["10:15"], "flight_numbers": ["AX200"] },
+    { "route_id": "ABQ-DEN", "origin": "ABQ", "destination": "DEN", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 80, "departures": ["13:40"], "flight_numbers": ["AX201"] },
+    { "route_id": "DEN-COS", "origin": "DEN", "destination": "COS", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 45, "departures": ["10:15"], "flight_numbers": ["AX210"] },
+    { "route_id": "COS-DEN", "origin": "COS", "destination": "DEN", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 45, "departures": ["13:40"], "flight_numbers": ["AX211"] },
+    { "route_id": "DEN-SLC", "origin": "DEN", "destination": "SLC", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 75, "departures": ["10:15"], "flight_numbers": ["AX220"] },
+    { "route_id": "SLC-DEN", "origin": "SLC", "destination": "DEN", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 75, "departures": ["13:40"], "flight_numbers": ["AX221"] },
+    { "route_id": "DEN-ELP", "origin": "DEN", "destination": "ELP", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 95, "departures": ["10:15"], "flight_numbers": ["AX230"] },
+    { "route_id": "ELP-DEN", "origin": "ELP", "destination": "DEN", "aircraft_type": "E175", "freq_per_day": 1, "duration_minutes": 95, "departures": ["13:40"], "flight_numbers": ["AX231"] }
+  ],
+  "od_pairs": {
+    "direct": [
+      { "pair_id": "OD-DEN-LAX", "origin": "DEN", "destination": "LAX", "via_legs": ["DEN-LAX"] },
+      { "pair_id": "OD-DEN-SFO", "origin": "DEN", "destination": "SFO", "via_legs": ["DEN-SFO"] },
+      { "pair_id": "OD-DEN-SEA", "origin": "DEN", "destination": "SEA", "via_legs": ["DEN-SEA"] },
+      { "pair_id": "OD-DEN-LAS", "origin": "DEN", "destination": "LAS", "via_legs": ["DEN-LAS"] },
+      { "pair_id": "OD-DEN-PHX", "origin": "DEN", "destination": "PHX", "via_legs": ["DEN-PHX"] },
+      { "pair_id": "OD-DEN-ORD", "origin": "DEN", "destination": "ORD", "via_legs": ["DEN-ORD"] },
+      { "pair_id": "OD-DEN-ABQ", "origin": "DEN", "destination": "ABQ", "via_legs": ["DEN-ABQ"] },
+      { "pair_id": "OD-DEN-COS", "origin": "DEN", "destination": "COS", "via_legs": ["DEN-COS"] },
+      { "pair_id": "OD-DEN-SLC", "origin": "DEN", "destination": "SLC", "via_legs": ["DEN-SLC"] },
+      { "pair_id": "OD-DEN-ELP", "origin": "DEN", "destination": "ELP", "via_legs": ["DEN-ELP"] }
+    ],
+    "connecting_via_hub": [
+      { "pair_id": "OD-ABQ-LAS", "origin": "ABQ", "destination": "LAS", "via_legs": ["ABQ-DEN", "DEN-LAS"] },
+      { "pair_id": "OD-COS-ORD", "origin": "COS", "destination": "ORD", "via_legs": ["COS-DEN", "DEN-ORD"] },
+      { "pair_id": "OD-SLC-PHX", "origin": "SLC", "destination": "PHX", "via_legs": ["SLC-DEN", "DEN-PHX"] },
+      { "pair_id": "OD-ELP-SEA", "origin": "ELP", "destination": "SEA", "via_legs": ["ELP-DEN", "DEN-SEA"] },
+      { "pair_id": "OD-LAX-ORD", "origin": "LAX", "destination": "ORD", "via_legs": ["LAX-DEN", "DEN-ORD"] },
+      { "pair_id": "OD-SFO-ABQ", "origin": "SFO", "destination": "ABQ", "via_legs": ["SFO-DEN", "DEN-ABQ"] }
+    ]
+  },
+  "initial_od_allocations": [
+    { "od_pair_id": "OD-ABQ-LAS", "route_id": "ABQ-DEN", "cabin": "Y", "allocation_limit": 24, "note": "protect regional leg for connecting traffic" },
+    { "od_pair_id": "OD-ABQ-LAS", "route_id": "DEN-LAS", "cabin": "Y", "allocation_limit": 30, "note": "cap trunk leg consumption by connecting pair" },
+    { "od_pair_id": "OD-LAX-ORD", "route_id": "LAX-DEN", "cabin": "Y", "allocation_limit": 40, "note": "example cap on first leg" },
+    { "od_pair_id": "OD-LAX-ORD", "route_id": "DEN-ORD", "cabin": "Y", "allocation_limit": 40, "note": "example cap on second leg" }
+  ],
+  "inventory_bootstrap": {
+    "description": "Seed bucket splits per cabin (percentages of cabin total, floored). Remainder goes to the cabin overflow pool. Invariant Σ buckets + pool ≤ cabin_total holds by construction.",
+    "splits": {
+      "Y": [
+        { "attribute_combination": { "refundable": false, "fare_type": "value" }, "pct": 40 },
+        { "attribute_combination": { "refundable": true, "fare_type": "flex" }, "pct": 30 }
+      ],
+      "W": [
+        { "attribute_combination": { "refundable": true, "fare_type": "premium_flex" }, "pct": 50 }
+      ],
+      "C": [
+        { "attribute_combination": { "refundable": true, "fare_type": "business_flex" }, "pct": 60 }
+      ]
+    }
+  },
+  "defaults": {
+    "hold_ttl_minutes": 20,
+    "guardrails": {
+      "capacity_cap_pct": 15,
+      "rate_limit_minutes": 30,
+      "lock_state": "unlocked",
+      "circuit_breaker": { "max_auto_changes_per_hour": 6, "action": "pause_and_alert" }
+    }
+  }
+}

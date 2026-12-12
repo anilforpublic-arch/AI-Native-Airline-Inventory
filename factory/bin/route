@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""
+Factory route — maps a job's intake risk and surfaces onto a set of agents.
+
+Usage: route <job-id>
+
+The result is recorded in job.json with `job agents`.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+FACTORY = Path(__file__).resolve().parents[1]
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+
+ROUTING = CONFIG["routing"]
+SURFACE_REVIEWERS = CONFIG["surface_reviewers"]
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"route: {msg}\n")
+    sys.exit(code)
+
+
+def load_job(job_id: str) -> dict[str, Any]:
+    path = FACTORY / "jobs" / job_id / "job.json"
+    if not path.exists():
+        die(f"job.json not found: {path}")
+    return json.loads(path.read_text())
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        die("usage: route <job-id>")
+
+    job_id = sys.argv[1]
+
+    result = subprocess.run(
+        [str(FACTORY / "bin" / "job"), "sync", job_id],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        die(f"job sync failed: {result.stderr}")
+
+    job = load_job(job_id)
+    intake = job.get("intake")
+    if not intake:
+        die("job has no intake")
+
+    risk = intake.get("RISK")
+    if not risk:
+        die("intake missing RISK")
+    if risk not in ROUTING:
+        die(f"unknown risk '{risk}'; valid: {', '.join(ROUTING)}")
+
+    reviewers: dict[str, str] = dict(ROUTING[risk])
+
+    surfaces = intake.get("SURFACES", "none")
+    if surfaces != "none":
+        for s in [x.strip() for x in surfaces.split(",")]:
+            if s not in SURFACE_REVIEWERS:
+                die(f"unknown surface '{s}'; valid: {', '.join(SURFACE_REVIEWERS)}")
+            reviewers.update(SURFACE_REVIEWERS[s])
+
+    subprocess.run(
+        [str(FACTORY / "bin" / "job"), "agents", job_id, json.dumps(reviewers)],
+        check=True,
+    )
+
+    print(f"job {job_id}: reviewers = {reviewers}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

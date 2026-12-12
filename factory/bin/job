@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""
+Factory job orchestrator — the only writer of factory/jobs/<job-id>/job.json.
+
+Everything else reads state; only this file mutates it. It is a state machine
+over job stages with GitHub/git side effects attached to transitions.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+FACTORY = Path(__file__).resolve().parents[1]
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+BASE_BRANCH = CONFIG["base_branch"]
+MERGE_METHOD = CONFIG["merge_method"]
+LABELS = CONFIG["labels"]
+PORTS = CONFIG["ports"]
+ROUTING = CONFIG["routing"]
+SURFACE_REVIEWERS = CONFIG["surface_reviewers"]
+MAX_ROUNDS = CONFIG["max_rounds"]
+CONCURRENCY = CONFIG["concurrency"]
+MARKER = "<!-- factory -->"
+
+TRANSITIONS: dict[str, list[str]] = {
+    "new": ["intake", "rejected"],
+    "intake": ["routing", "needs-info", "rejected"],
+    "routing": ["spec"],
+    "spec": ["build"],
+    "build": ["gate"],
+    "gate": ["review", "build"],
+    "review": ["approve", "build"],
+    "approve": ["merge", "needs-human"],
+    "merge": ["merged"],
+    "needs-info": ["intake"],
+    "needs-human": ["merge", "rejected"],
+    "rejected": [],
+    "merged": [],
+}
+TERMINAL = {"merged", "rejected"}
+WAITING = {"needs-info", "needs-human"}
+
+
+@dataclass
+class Job:
+    id: str
+    issue: int
+    title: str
+    stage: str = "new"
+    round: int = 0
+    branch: str | None = None
+    worktree: str | None = None
+    intake: dict[str, Any] | None = None
+    reviewers: dict[str, str] | None = None
+    pr: int | None = None
+    cost_usd: float = 0.0
+    updated: float = 0.0
+    started: float | None = None
+    last_comment_at: float | None = None
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"job: {msg}\n")
+    sys.exit(code)
+
+
+def job_path(job_id: str) -> Path:
+    return FACTORY / "jobs" / job_id
+
+
+def job_file(job_id: str) -> Path:
+    return job_path(job_id) / "job.json"
+
+
+def lock_path(job_id: str) -> Path:
+    return job_path(job_id) / ".lock"
+
+
+def load_job(job_id: str) -> Job:
+    path = job_file(job_id)
+    if not path.exists():
+        die(f"job.json not found: {path}")
+    data = json.loads(path.read_text())
+    return Job(**data)
+
+
+def save_job(job: Job, lock_fp) -> None:
+    job.updated = time.time()
+    tmp = job_file(job.id).with_suffix(".tmp")
+    tmp.write_text(json.dumps(job.__dict__, indent=2))
+    tmp.replace(job_file(job.id))
+
+
+def with_lock(job_id: str, fn):
+    path = lock_path(job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as fp:
+        fcntl.flock(fp, fcntl.LOCK_EX)
+        try:
+            job = load_job(job_id) if job_file(job_id).exists() else Job(id=job_id, issue=0, title="")
+            result = fn(job, fp)
+            save_job(job, fp)
+            return result
+        finally:
+            fcntl.flock(fp, fcntl.LOCK_UN)
+
+
+def advance(job_id: str, target: str) -> None:
+    def _do(job: Job, fp) -> None:
+        if target not in TRANSITIONS.get(job.stage, []):
+            die(f"illegal transition {job.stage} -> {target}")
+        if target == "intake":
+            if job.stage != "new":
+                die("intake only from new")
+        elif target == "routing":
+            if not job.intake or job.intake.get("DECISION") != "ACCEPT":
+                die("routing needs ACCEPT intake")
+        elif target == "spec":
+            if not job.intake:
+                die("spec needs intake")
+        elif target == "build":
+            if not job.branch:
+                die("build needs branch")
+        elif target == "gate":
+            if job.round < 1:
+                die("gate needs round >= 1")
+        elif target == "review":
+            if not job.reviewers:
+                die("review needs reviewers")
+        elif target == "approve":
+            if job.round >= MAX_ROUNDS:
+                target = "needs-human"
+        elif target == "merge":
+            if job.pr is None:
+                die("merge needs PR number")
+        elif target == "rejected":
+            pass
+        elif target == "needs-info":
+            pass
+        elif target == "needs-human":
+            pass
+
+        old = job.stage
+        job.stage = target
+
+        if target == "routing":
+            job.round = 1
+            job.started = time.time()
+            job.branch = f"factory/{job.id}"
+            job.worktree = str(FACTORY / ".worktrees" / job.id)
+        elif target == "spec":
+            pass
+        elif target == "build":
+            pass
+        elif target == "gate":
+            pass
+        elif target == "review":
+            pass
+        elif target == "approve":
+            pass
+        elif target == "merge":
+            pass
+        elif target == "needs-human":
+            pass
+
+        if old != target:
+            run_transition_hooks(job, old, target)
+
+    with_lock(job_id, _do)
+
+
+def run_transition_hooks(job: Job, old: str, new: str) -> None:
+    if new == "intake":
+        create_issue_md(job)
+    elif new == "routing":
+        create_worktree(job)
+        run_route(job)
+    elif new == "spec":
+        pass
+    elif new == "build":
+        pass
+    elif new == "gate":
+        run_gate(job)
+    elif new == "review":
+        spawn_reviewers(job)
+    elif new == "approve":
+        run_approver(job)
+    elif new == "merge":
+        run_merge(job)
+    elif new == "needs-human":
+        escalate(job)
+    elif new == "rejected":
+        pass
+
+
+def create_issue_md(job: Job) -> None:
+    import subprocess
+    issue = subprocess.run(
+        ["gh", "issue", "view", str(job.issue), "--json", "title,body,author,comments"],
+        capture_output=True,
+        text=True,
+    )
+    if issue.returncode:
+        die(f"gh issue view failed: {issue.stderr}")
+    data = json.loads(issue.stdout)
+    md = f"# Issue #{job.issue}: {data['title']}\n\n"
+    md += f"**Author:** @{data['author']['login']}\n\n"
+    md += f"{data['body']}\n\n"
+    if data.get("comments"):
+        md += "## Comments\n\n"
+        for c in data["comments"]:
+            md += f"### @{c['author']['login']} at {c['createdAt']}\n\n{c['body']}\n\n"
+    (job_path(job.id) / "issue.md").write_text(md)
+
+
+def create_worktree(job: Job) -> None:
+    worktree = FACTORY / ".worktrees" / job.id
+    if worktree.exists():
+        subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], capture_output=True)
+    subprocess.run(["git", "worktree", "add", str(worktree), job.branch], check=True)
+
+
+def run_route(job: Job) -> None:
+    result = subprocess.run(
+        [str(FACTORY / "bin" / "route"), job.id],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        die(f"route failed: {result.stderr}")
+
+
+def run_gate(job: Job) -> None:
+    result = subprocess.run(
+        [str(FACTORY / "bin" / "gate"), job.id],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode and job.stage != "build":
+        advance(job.id, "build")
+
+
+def spawn_reviewers(job: Job) -> None:
+    for reviewer_key in job.reviewers:
+        pass
+
+
+def run_approver(job: Job) -> None:
+    pass
+
+
+def run_merge(job: Job) -> None:
+    worktree = FACTORY / ".worktrees" / job.id
+    subprocess.run(["git", "-C", str(worktree), "push", "origin", job.branch], check=True)
+    subprocess.run(
+        ["gh", "pr", "merge", str(job.pr), f"--{MERGE_METHOD}", "--delete-branch"],
+        check=True,
+    )
+    subprocess.run(["git", "worktree", "remove", str(worktree)], check=True)
+
+
+def escalate(job: Job) -> None:
+    subprocess.run(
+        ["gh", "issue", "edit", str(job.issue), "--add-label", LABELS["needs_human"]],
+        check=True,
+    )
+    (job_path(job.id) / "decision.md").write_text(
+        "ESCALATED: Awaiting human decision.\n"
+    )
+
+
+def cmd_queue() -> None:
+    issues = subprocess.run(
+        ["gh", "issue", "list", "--label", LABELS["queue"], "--json", "number,title,labels,updatedAt"],
+        capture_output=True,
+        text=True,
+    ).stdout
+    data = json.loads(issues)
+    running = 0
+    for job_dir in (FACTORY / "jobs").glob("*"):
+        if job_dir.is_dir():
+            try:
+                j = load_job(job_dir.name)
+                if j.stage not in TERMINAL and j.stage not in WAITING:
+                    running += 1
+            except Exception:
+                pass
+    for item in data:
+        job_id = f"job-{item['number']}"
+        try:
+            j = load_job(job_id)
+        except Exception:
+            j = Job(id=job_id, issue=item["number"], title=item["title"])
+        status = "new"
+        if job_file(job_id).exists():
+            status = j.stage
+        if status in TERMINAL:
+            kind = "skip"
+        elif status in WAITING:
+            kind = "wait"
+        elif running >= CONCURRENCY:
+            kind = "hold"
+        else:
+            kind = "resume" if status != "new" else "new"
+        print(f"{job_id}\t{status}\t{kind}\t{item['title']}")
+
+
+def cmd_create(job_id: str) -> None:
+    num = int(job_id.split("-")[-1])
+    job = Job(id=job_id, issue=num, title="", stage="new")
+    job_path(job_id).mkdir(parents=True, exist_ok=True)
+    job_file(job_id).write_text(json.dumps(job.__dict__, indent=2))
+    advance(job_id, "intake")
+
+
+def cmd_advance(job_id: str, target: str) -> None:
+    advance(job_id, target)
+
+
+def cmd_merge(job_id: str) -> None:
+    advance(job_id, "merge")
+
+
+def cmd_feedback(job_id: str, text: str) -> None:
+    path = job_path(job_id) / f"feedback-{int(time.time())}.md"
+    path.write_text(text)
+
+
+def cmd_reject(job_id: str, reason: str) -> None:
+    def _do(job: Job, fp) -> None:
+        if job.stage not in {"new", "intake", "needs-info"}:
+            die(f"cannot reject from {job.stage}")
+        job.stage = "rejected"
+    with_lock(job_id, _do)
+    subprocess.run(
+        ["gh", "issue", "edit", str(load_job(job_id).issue), "--add-label", LABELS["queue"], "--remove-label", "factory"],
+        check=True,
+    )
+
+
+def cmd_agents(job_id: str, json_str: str) -> None:
+    def _do(job: Job, fp) -> None:
+        job.reviewers = json.loads(json_str)
+    with_lock(job_id, _do)
+
+
+def cmd_sync(job_id: str) -> None:
+    def _do(job: Job, fp) -> None:
+        pass
+    with_lock(job_id, _do)
+
+
+def cmd_summary(job_id: str) -> None:
+    job = load_job(job_id)
+    print(f"Job: {job.id}")
+    print(f"Issue: #{job.issue} ({job.title})")
+    print(f"Stage: {job.stage}")
+    print(f"Round: {job.round}/{MAX_ROUNDS}")
+    print(f"Branch: {job.branch}")
+    print(f"Worktree: {job.worktree}")
+    if job.intake:
+        print(f"Intake: {job.intake.get('DECISION')} risk={job.intake.get('RISK')} surfaces={job.intake.get('SURFACES')}")
+    if job.reviewers:
+        print(f"Reviewers: {job.reviewers}")
+    if job.pr:
+        print(f"PR: #{job.pr}")
+    print(f"Cost: ${job.cost_usd:.4f}")
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        die("usage: job <command> [args...]")
+    cmd = sys.argv[1]
+    if cmd == "queue":
+        cmd_queue()
+    elif cmd == "create":
+        if len(sys.argv) != 3:
+            die("usage: job create <job-id>")
+        cmd_create(sys.argv[2])
+    elif cmd == "advance":
+        if len(sys.argv) != 4:
+            die("usage: job advance <job-id> <target>")
+        cmd_advance(sys.argv[2], sys.argv[3])
+    elif cmd == "merge":
+        if len(sys.argv) != 3:
+            die("usage: job merge <job-id>")
+        cmd_merge(sys.argv[2])
+    elif cmd == "feedback":
+        if len(sys.argv) != 4:
+            die("usage: job feedback <job-id> <text>")
+        cmd_feedback(sys.argv[2], sys.argv[3])
+    elif cmd == "reject":
+        if len(sys.argv) != 4:
+            die("usage: job reject <job-id> <reason>")
+        cmd_reject(sys.argv[2], sys.argv[3])
+    elif cmd == "agents":
+        if len(sys.argv) != 4:
+            die("usage: job agents <job-id> <json>")
+        cmd_agents(sys.argv[2], sys.argv[3])
+    elif cmd == "sync":
+        if len(sys.argv) != 3:
+            die("usage: job sync <job-id>")
+        cmd_sync(sys.argv[2])
+    elif cmd == "summary":
+        if len(sys.argv) != 3:
+            die("usage: job summary <job-id>")
+        cmd_summary(sys.argv[2])
+    else:
+        die(f"unknown command: {cmd}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

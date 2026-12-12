@@ -1,0 +1,571 @@
+warning: unused workspace dependency `jsonschema`
+  --> Cargo.toml:36:1
+   |
+36 | jsonschema = "0.20"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `jsonschema`
+warning: unused workspace dependency `sqlx`
+  --> Cargo.toml:34:1
+   |
+34 | sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "macros", "bigdecimal"] }
+   | ^^^^
+   |
+help: consider removing the workspace dependency `sqlx`
+warning: workspace (manifest) generated 2 warnings
+warning: unused import: `TimeZone`
+ --> crates/rules-engine/src/condition.rs:1:45
+  |
+1 | use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc};
+  |                                             ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `uuid::Uuid`
+ --> crates/rules-engine/src/condition.rs:4:5
+  |
+4 | use uuid::Uuid;
+  |     ^^^^^^^^^^
+
+warning: unused imports: `RuleDomain` and `RuleScope`
+ --> crates/rules-engine/src/evaluator.rs:1:21
+  |
+1 | use crate::action::{RuleDomain, RuleScope};
+  |                     ^^^^^^^^^^  ^^^^^^^^^
+
+warning: unused imports: `AdvancePurchase`, `InventoryAction`, and `PricingAction`
+ --> crates/rules-engine/src/evaluator.rs:2:21
+  |
+2 | use crate::{Action, AdvancePurchase, Condition, ConditionField, ConditionOperator, ConditionValue, InventoryAction, PricingAction, Ru...
+  |                     ^^^^^^^^^^^^^^^                                                                ^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^
+
+warning: unused import: `RulesEngineError`
+ --> crates/rules-engine/src/evaluator.rs:3:20
+  |
+3 | use crate::error::{RulesEngineError, Result};
+  |                    ^^^^^^^^^^^^^^^^
+
+warning: unused import: `Condition`
+ --> crates/rules-engine/src/preview.rs:2:21
+  |
+2 | use crate::{Action, Condition, Rule};
+  |                     ^^^^^^^^^
+
+warning: variable does not need to be mutable
+   --> crates/rules-engine/src/preview.rs:205:13
+    |
+205 |         let mut legs_affected = Vec::new();
+    |             ----^^^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `leg_route`
+   --> crates/rules-engine/src/preview.rs:207:13
+    |
+207 |         for leg_route in &od_pair.via_legs {
+    |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_leg_route`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `CABINS` is never used
+   --> crates/rules-engine/src/preview.rs:319:7
+    |
+319 | const CABINS: [&str; 4] = ["Y", "W", "C", "F"];
+    |       ^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `uuid::Uuid`
+ --> crates/rules-engine/src/condition.rs:4:5
+  |
+4 | use uuid::Uuid;
+  |     ^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `InventoryAction`
+ --> crates/rules-engine/src/evaluator.rs:2:100
+  |
+2 | use crate::{Action, AdvancePurchase, Condition, ConditionField, ConditionOperator, ConditionValue, InventoryAction, PricingAction, Ru...
+  |                                                                                                    ^^^^^^^^^^^^^^^
+
+warning: unused import: `RuleScope`
+   --> crates/rules-engine/src/schema.rs:507:29
+    |
+507 |     use crate::{RuleDomain, RuleScope};
+    |                             ^^^^^^^^^
+
+warning: unused import: `chrono::Utc`
+   --> crates/rules-engine/src/schema.rs:508:9
+    |
+508 |     use chrono::Utc;
+    |         ^^^^^^^^^^^
+
+warning: unused import: `uuid::Uuid`
+   --> crates/rules-engine/src/schema.rs:510:9
+    |
+510 |     use uuid::Uuid;
+    |         ^^^^^^^^^^
+
+warning: `rules-engine` (lib) generated 9 warnings (run `cargo fix --lib -p rules-engine` to apply 8 suggestions)
+warning: `rules-engine` (lib test) generated 11 warnings (6 duplicates) (run `cargo fix --lib -p rules-engine --tests` to apply 5 suggestions)
+warning: unused imports: `AttributeDataType` and `ProductLifecycle`
+ --> services/product-service/src/store.rs:3:31
+  |
+3 | use product_core::{Attribute, AttributeDataType, Product, ProductCategory, ProductLifecycle};
+  |                               ^^^^^^^^^^^^^^^^^                            ^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `delete`
+ --> services/product-service/src/lib.rs:6:37
+  |
+6 | use axum::routing::{get, post, put, delete};
+  |                                     ^^^^^^
+
+warning: unused import: `std::collections::BTreeMap`
+ --> services/rules-service/src/api.rs:4:5
+  |
+4 | use std::collections::BTreeMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `RulePreviewResponse` and `RuleValidateResponse`
+ --> services/rules-service/src/handlers.rs:8:70
+  |
+8 |     ErrorBody, RuleCreateRequest, RuleListQuery, RulePreviewRequest, RulePreviewResponse,
+  |                                                                      ^^^^^^^^^^^^^^^^^^^
+9 |     RuleResponse, RulePage, RuleUpdateRequest, RuleValidateRequest, RuleValidateResponse,
+  |                                                                     ^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `Condition` and `RuleScope`
+ --> services/rules-service/src/store.rs:3:28
+  |
+3 | use rules_engine::{Action, Condition, Rule, RuleDomain, RuleScope, get_validator, RulesEngineError};
+  |                            ^^^^^^^^^                    ^^^^^^^^^
+
+warning: unused imports: `delete` and `put`
+ --> services/rules-service/src/lib.rs:6:32
+  |
+6 | use axum::routing::{get, post, put, delete};
+  |                                ^^^  ^^^^^^
+
+warning: `product-service` (lib) generated 2 warnings (run `cargo fix --lib -p product-service` to apply 2 suggestions)
+warning: `rules-service` (lib) generated 4 warnings (run `cargo fix --lib -p rules-service` to apply 4 suggestions)
+warning: `product-service` (lib test) generated 2 warnings (2 duplicates)
+warning: `rules-service` (lib test) generated 4 warnings (4 duplicates)
+warning: unused variable: `req`
+  --> crates/order-core/src/payment.rs:71:31
+   |
+71 |     async fn authorize(&self, req: MockPaymentRequest) -> Result<MockPaymentResponse, OrderError> {
+   |                               ^^^ help: if this is intentional, prefix it with an underscore: `_req`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `OfferAcceptResponse` and `OfferPriceResponse`
+  --> services/offer-service/src/handlers.rs:14:150
+   |
+14 | ...fferResponse, OfferPage, OfferUpdateRequest, OfferAcceptResponse, OfferPriceResponse};
+   |                                                 ^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `delete` and `put`
+ --> services/offer-service/src/lib.rs:6:32
+  |
+6 | use axum::routing::{get, post, put, delete};
+  |                                ^^^  ^^^^^^
+
+warning: variable does not need to be mutable
+   --> services/offer-service/src/store.rs:122:17
+    |
+122 |             let mut offer_ids = self.offer_ids.write().await;
+    |                 ----^^^^^^^^^
+    |                 |
+    |                 help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `order-core` (lib) generated 1 warning (run `cargo fix --lib -p order-core` to apply 1 suggestion)
+warning: `offer-service` (lib) generated 3 warnings (run `cargo fix --lib -p offer-service` to apply 3 suggestions)
+warning: `order-core` (lib test) generated 1 warning (1 duplicate)
+warning: `offer-service` (lib test) generated 3 warnings (3 duplicates)
+warning: unused import: `put`
+ --> services/order-service/src/lib.rs:9:32
+  |
+9 | use axum::routing::{get, post, put};
+  |                                ^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `order-service` (lib) generated 1 warning (run `cargo fix --lib -p order-service` to apply 1 suggestion)
+warning: `order-service` (lib test) generated 1 warning (1 duplicate)
+warning: unused import: `put`
+ --> services/inventory-service/src/lib.rs:9:32
+  |
+9 | use axum::routing::{get, post, put};
+  |                                ^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `cur`
+   --> services/inventory-service/src/flights.rs:324:18
+    |
+324 |             Some(cur) => {
+    |                  ^^^ help: if this is intentional, prefix it with an underscore: `_cur`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: type `OdPairRow` is more private than the item `NetworkSeed::od_pairs`
+   --> services/inventory-service/src/seed.rs:163:5
+    |
+163 |     pub od_pairs: Vec<OdPairRow>,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `NetworkSeed::od_pairs` is reachable at visibility `pub`
+    |
+note: but type `OdPairRow` is only usable at visibility `pub(self)`
+   --> services/inventory-service/src/seed.rs:142:1
+    |
+142 | struct OdPairRow {
+    | ^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: type `AllocationRow` is more private than the item `NetworkSeed::allocations`
+   --> services/inventory-service/src/seed.rs:164:5
+    |
+164 |     pub allocations: Vec<AllocationRow>,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `NetworkSeed::allocations` is reachable at visibility `pub`
+    |
+note: but type `AllocationRow` is only usable at visibility `pub(self)`
+   --> services/inventory-service/src/seed.rs:150:1
+    |
+150 | struct AllocationRow {
+    | ^^^^^^^^^^^^^^^^^^^^
+
+warning: multiple methods are never used
+    --> services/inventory-service/src/postgres.rs:2151:14
+     |
+1882 | impl PostgresStore {
+     | ------------------ methods in this implementation
+...
+2151 |     async fn guardrails_put(
+     |              ^^^^^^^^^^^^^^
+...
+2185 |     async fn list_flights(&self, query: &FlightListQuery) -> Result<FlightPage, StoreError> {
+     |              ^^^^^^^^^^^^
+...
+2235 |     async fn get_flight(&self, flight_id: Uuid) -> Result<Option<FlightData>, StoreError> {
+     |              ^^^^^^^^^^
+...
+2246 |     async fn create_flight(&self, req: FlightCreateData) -> Result<FlightData, StoreError> {
+     |              ^^^^^^^^^^^^^
+...
+2294 |     async fn update_flight(
+     |              ^^^^^^^^^^^^^
+...
+2391 |     async fn equipment_swap(
+     |              ^^^^^^^^^^^^^^
+...
+2479 |     async fn reset(&self) -> Result<(), StoreError> {
+     |              ^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `inventory-service` (lib) generated 5 warnings (run `cargo fix --lib -p inventory-service` to apply 2 suggestions)
+warning: `inventory-service` (lib test) generated 5 warnings (5 duplicates)
+warning: unused dependency `product-core`
+  --> crates/offer-core/Cargo.toml:12:1
+   |
+12 | product-core.workspace = true
+   | ^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `product-core`
+warning: `offer-core` (manifest) generated 1 warning
+warning: unused dependency `rules-engine`
+  --> services/product-service/Cargo.toml:16:1
+   |
+16 | rules-engine.workspace = true
+   | ^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `rules-engine`
+warning: `product-service` (manifest) generated 1 warning
+warning: unused dependency `product-core`
+  --> services/rules-service/Cargo.toml:16:1
+   |
+16 | product-core.workspace = true
+   | ^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `product-core`
+warning: `rules-service` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src/lib.rs (target/debug/build/inventory-core/bae2605ee2db8875/out/inventory_core-bae2605ee2db8875)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/inventory.rs (target/debug/build/inventory-core/2df1835074cd9255/out/inventory-2df1835074cd9255)
+
+running 19 tests
+test capacity_invariant_rejects_bucket_overflow ... ok
+test blocked_seats_reduce_sellable ... ok
+test from_seeds_preserves_loaded_state_and_accumulates_holds ... ok
+test atomic_multi_leg_sell_all_or_nothing ... ok
+test from_seeds_rejects_missing_or_duplicate_pool ... ok
+test flex_demand_skips_less_specific_bucket_and_draws_flex_then_pool ... ok
+test commit_detects_state_changed_between_plan_and_commit ... ok
+test hold_release_returns_seats ... ok
+test atomic_multi_flight_hold_all_or_nothing ... ok
+test hold_confirm_release_cycle ... ok
+test hold_expiry_releases_seats ... ok
+test invariants_hold_after_mixed_workload ... ok
+test oversell_rejected_and_state_unchanged ... ok
+test pool_gets_remainder_and_capacities_sum_to_cabin_total ... ok
+test itinerary_available_is_min_across_legs ... ok
+test refundable_demand_drains_most_specific_covering_bucket_first ... ok
+test unknown_flight_and_cabin_errors ... ok
+test string_typed_value_does_not_match_boolean_value ... ok
+test unrestricted_demand_drains_buckets_in_specificity_order_then_pool ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/inventory-service/961063bbabd5d83f/out/inventory_service-961063bbabd5d83f)
+
+running 13 tests
+test flights::tests::plan_grows_and_shrinks_pool ... ok
+test flights::tests::create_validation_rejects_bad_input ... ok
+test flights::tests::plan_rejects_bucket_overflow ... ok
+test flights::tests::plan_opens_new_cabin ... ok
+test flights::tests::plan_rejects_below_committed ... ok
+test flights::tests::plan_rejects_pool_committed_overflow ... ok
+test flights::tests::open_layout_matches_fixture_math ... ok
+test flights::tests::plan_removes_only_empty_cabins ... ok
+test seed::tests::allocations_expand_per_scheduled_flight ... ok
+test seed::tests::bucket_plus_pool_equals_cabin_total ... ok
+test seed::tests::fixture_parses_and_expands_deterministically ... ok
+test seed::tests::record_ids_are_stable_across_expansions ... ok
+test seed::tests::ancillary_caps_eager_open_per_flight_cabin_product ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+     Running unittests src/main.rs (target/debug/build/inventory-service/d7a28a16d19e7088/out/inventory_service-d7a28a16d19e7088)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/api.rs (target/debug/build/inventory-service/fcd9b8144c17852a/out/api-fcd9b8144c17852a)
+
+running 6 tests
+test availability_unknown_flight_is_404 ... ok
+test hold_oversell_is_409 ... ok
+test guardrails_get_and_put ... ok
+test availability_returns_records_and_itinerary_available ... ok
+test hold_create_get_and_availability_reflection ... ok
+test hold_spans_multi_leg_itinerary_atomically ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/flights_api.rs (target/debug/build/inventory-service/a0de3e9f170d859c/out/flights_api-a0de3e9f170d859c)
+
+running 9 tests
+test get_and_update_unknown_flight_are_404 ... ok
+test create_flight_validation_errors ... ok
+test equipment_swap_applied_rederives_layout ... ok
+test demo_flights_remain_visible_through_the_list_api ... ok
+test swap_below_committed_seats_is_rejected ... ok
+test create_flight_opens_model_c_inventory ... ok
+test equipment_swap_rejected_on_invariant_violation ... ok
+test update_flight_recalculates_inventory_and_rejects_infeasible_shrink ... ok
+test list_flights_filters_and_pagination ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/store_conformance.rs (target/debug/build/inventory-service/dd442bf6c1220732/out/store_conformance-dd442bf6c1220732)
+
+running 2 tests
+test postgres_conformance ... ok
+test memory_conformance ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/build/offer-core/f399d9322506ac80/out/offer_core-f399d9322506ac80)
+
+running 2 tests
+test offer::tests::recalculate_total_single_quantity_unchanged ... ok
+test offer::tests::recalculate_total_multiplies_by_quantity ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/offer-service/8a332078dfa1d806/out/offer_service-8a332078dfa1d806)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/offer-service/3ef70e0d8e962ea5/out/offer_service-3ef70e0d8e962ea5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/order-core/858b778957bb6254/out/order_core-858b778957bb6254)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/order-service/a7998ecca1441e1c/out/order_service-a7998ecca1441e1c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/order-service/d085579be662dc54/out/order_service-d085579be662dc54)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/product-core/349f41d047cd9543/out/product_core-349f41d047cd9543)
+
+running 9 tests
+test attribute::tests::boolean_attribute_validation ... ok
+test attribute::tests::string_attribute_validation ... ok
+test attribute::tests::enum_attribute_validation ... ok
+test product::tests::fare_cannot_have_capacity_cap ... ok
+test product::tests::create_fare_product ... ok
+test product::tests::lifecycle_transitions ... ok
+test product::tests::product_update_validation ... ok
+test product::tests::ancillary_requires_capacity_cap ... ok
+test product::tests::create_ancillary_product ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/product-service/d501587fc9560ac7/out/product_service-d501587fc9560ac7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/product-service/2f1c7e7cc347209e/out/product_service-2f1c7e7cc347209e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/attribute_api.rs (target/debug/build/product-service/d2c5f3ba8bc11c15/out/attribute_api-d2c5f3ba8bc11c15)
+
+running 4 tests
+test override_scope_shape_is_validated ... ok
+test override_crud_and_conflicts ... ok
+test resolve_merges_network_route_flight ... ok
+test compatibility_check_enforces_the_matrix ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/attribute_conformance.rs (target/debug/build/product-service/273af97ecd661aaa/out/attribute_conformance-273af97ecd661aaa)
+
+running 2 tests
+test postgres_conformance ... ok
+test memory_conformance ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/rules-engine/28395f8aa1b118c2/out/rules_engine-28395f8aa1b118c2)
+
+running 13 tests
+test condition::tests::advance_purchase_matches ... ok
+test action::tests::inventory_action_serialization ... ok
+test action::tests::pricing_action_modifier ... ok
+test condition::tests::time_window_serialization ... ok
+test evaluator::tests::rule_not_effective_returns_no_match ... ok
+test condition::tests::day_of_week_matches ... ok
+test rule::tests::rule_creation_validates_domain ... ok
+test evaluator::tests::evaluates_pricing_discount_rule ... ok
+test evaluator::tests::evaluates_inventory_open_rule ... ok
+test preview::tests::preview_open_allocation ... ok
+test schema::tests::invalid_inventory_rule_fails ... ok
+test schema::tests::valid_pricing_rule_passes ... ok
+test schema::tests::valid_inventory_rule_passes ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/build/rules-service/e390ee7f03244a91/out/rules_service-e390ee7f03244a91)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/rules-service/ede0f5cfd2eeaebe/out/rules_service-ede0f5cfd2eeaebe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests inventory_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests inventory_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests offer_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests offer_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests order_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests order_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests product_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests product_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rules_engine
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rules_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

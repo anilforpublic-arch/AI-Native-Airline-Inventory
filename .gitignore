@@ -1,0 +1,23 @@
+# Software factory state
+/factory/jobs/
+/.worktrees/
+
+# Rust
+/target/
+Cargo.lock
+
+# IDE/OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs
+*.log
+logs/
+
+# Local config
+.env
+.env.local
+*.local
