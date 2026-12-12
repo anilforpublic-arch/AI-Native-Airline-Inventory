@@ -332,10 +332,6 @@ pub struct OdAllocationUpdateRequest {
     pub effective_to: Option<String>,
     #[serde(default)]
     pub version: Option<u64>,
-    /// Raw present-keys (filled by the handler via a second deserialize pass
-    /// over the same body — see `update_od_allocation`).
-    #[serde(skip)]
-    pub present_keys: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Deserialize)]

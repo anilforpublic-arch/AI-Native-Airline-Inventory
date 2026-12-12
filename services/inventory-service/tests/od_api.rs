@@ -430,6 +430,78 @@ async fn update_conflicts_and_validation() {
 }
 
 #[tokio::test]
+async fn update_validation_negative_allocation_limit() {
+    let router = app();
+    let (status, created) = create_allocation(&router, base_create()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // PUT with negative allocation_limit -> 400 invalid_request (same as create).
+    let response = router
+        .clone()
+        .oneshot(put_json(
+            &format!("/v1/od/allocations/{id}"),
+            json!({ "allocation_limit": -1, "version": 1 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], "invalid_request");
+
+    // Stored row unchanged.
+    let response = router
+        .clone()
+        .oneshot(get(&format!("/v1/od/allocations/{id}")))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await, created);
+}
+
+#[tokio::test]
+async fn create_validation_over_range_allocation_limit() {
+    let router = app();
+
+    // POST with allocation_limit > i32::MAX -> 400 invalid_request.
+    let mut bad = base_create();
+    bad["allocation_limit"] = json!((i32::MAX as i64) + 1000);
+    let (status, body) = create_allocation(&router, bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "invalid_request");
+
+    // List unchanged.
+    let (_, after) = list_allocations(&router, "/v1/od/allocations").await;
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn update_validation_over_range_allocation_limit() {
+    let router = app();
+    let (status, created) = create_allocation(&router, base_create()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // PUT with allocation_limit > i32::MAX -> 400 invalid_request.
+    let response = router
+        .clone()
+        .oneshot(put_json(
+            &format!("/v1/od/allocations/{id}"),
+            json!({ "allocation_limit": (i32::MAX as i64) + 1000, "version": 1 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], "invalid_request");
+
+    // Stored row unchanged.
+    let response = router
+        .clone()
+        .oneshot(get(&format!("/v1/od/allocations/{id}")))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await, created);
+}
+
+#[tokio::test]
 async fn constrained_availability_limit_binds() {
     let router = app();
 

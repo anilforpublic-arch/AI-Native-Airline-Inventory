@@ -2145,6 +2145,12 @@ impl InventoryStore for PostgresStore {
             .clone()
             .unwrap_or_else(|| serde_json::json!({}));
         let effective_from = req.effective_from.unwrap_or_else(Utc::now);
+        // Check allocation_limit fits in i32 (Postgres INTEGER column) before casting.
+        if req.allocation_limit > i32::MAX as i64 {
+            return Err(StoreError::Invalid(
+                "allocation_limit exceeds maximum allowed value".to_string(),
+            ));
+        }
         // Insert without ON CONFLICT: the unique index violation (23505) is
         // the race-proof duplicate check and maps to 409 conflict (never a
         // 500 with raw DB text).
@@ -2201,6 +2207,10 @@ impl InventoryStore for PostgresStore {
                 "stale version {} for allocation {allocation_id} (current {})",
                 req.expected_version, existing.version
             )));
+        }
+        // Validate incoming allocation_limit (if present) as i64 BEFORE any cast.
+        if let Some(limit) = req.allocation_limit {
+            validate_od_allocation_fields(&existing.cabin, limit, req.nesting_rule.as_ref())?;
         }
         let merged = OdAllocationData {
             od_pair_id: req.od_pair_id.unwrap_or(existing.od_pair_id),

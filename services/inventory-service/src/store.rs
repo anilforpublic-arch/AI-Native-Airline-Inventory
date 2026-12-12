@@ -485,8 +485,10 @@ pub fn demo_cabin_totals() -> BTreeMap<String, u32> {
 
 /// Pure validation shared by both backends (mirrors the `flights.rs`
 /// precedent): rejects negative limits, empty cabins and non-object nesting
-/// rules. Existence checks (pair/leg) stay in the backends because they read
-/// store state; date parsing happens in the handler.
+/// rules. Also rejects values exceeding the Postgres INTEGER column range
+/// (i32::MAX) so both backends behave identically. Existence checks
+/// (pair/leg) stay in the backends because they read store state; date
+/// parsing happens in the handler.
 pub fn validate_od_allocation_fields(
     cabin: &str,
     allocation_limit: i64,
@@ -498,6 +500,11 @@ pub fn validate_od_allocation_fields(
     if allocation_limit < 0 {
         return Err(StoreError::Invalid(
             "allocation_limit must be non-negative".to_string(),
+        ));
+    }
+    if allocation_limit > i32::MAX as i64 {
+        return Err(StoreError::Invalid(
+            "allocation_limit exceeds maximum allowed value".to_string(),
         ));
     }
     if let Some(rule) = nesting_rule {
@@ -1402,6 +1409,10 @@ impl InventoryStore for MemoryStore {
                 existing.version,
                 expected = req.expected_version
             )));
+        }
+        // Validate incoming allocation_limit (if present) as i64 BEFORE any cast.
+        if let Some(limit) = req.allocation_limit {
+            validate_od_allocation_fields(&existing.cabin, limit, req.nesting_rule.as_ref())?;
         }
         let merged = OdAllocationData {
             od_pair_id: req.od_pair_id.unwrap_or(existing.od_pair_id),
