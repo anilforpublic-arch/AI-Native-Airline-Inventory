@@ -169,6 +169,21 @@ async fn hold_spans_multi_leg_itinerary_atomically() {
 }
 
 #[tokio::test]
+async fn health_returns_ok() {
+    let response = seeded_app()
+        .oneshot(
+            Request::get("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body, json!({"status": "ok"}));
+}
+
+#[tokio::test]
 async fn guardrails_get_and_put() {
     let state = AppState::memory();
     let app = router(state.clone());
