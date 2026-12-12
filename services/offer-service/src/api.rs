@@ -2,7 +2,7 @@
 //! PRD §3.3, §4.6.4
 
 use chrono::{DateTime, Utc};
-use offer_core::{OfferComponentType, OfferCreate, OfferStatus};
+use offer_core::{FlightComponent, OfferComponentType, OfferCreate, OfferStatus};
 use rules_engine::RuleDomain;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ pub struct OfferResponse {
     pub shopping_session_id: Option<Uuid>,
     pub total_price: f64,
     pub currency: String,
+    /// Ordered itinerary legs (1..n); always present, `[]` for legacy offers.
+    pub itinerary_legs: Vec<FlightComponent>,
     pub components: Vec<OfferComponentResponse>,
     pub validity_expires_at: DateTime<Utc>,
     pub status: OfferStatus,
@@ -35,6 +37,7 @@ impl OfferResponse {
             shopping_session_id: offer.offer.shopping_session_id,
             total_price: offer.offer.total_price,
             currency: offer.offer.currency.clone(),
+            itinerary_legs: offer.offer.itinerary_legs.clone(),
             components: offer
                 .offer
                 .components
@@ -62,6 +65,17 @@ pub struct OfferComponentResponse {
     pub price: f64,
     pub currency: String,
     pub attributes: BTreeMap<String, serde_json::Value>,
+    /// 0-based position in `itinerary_legs` this component belongs to;
+    /// null when untied (whole itinerary) or on legacy offers.
+    pub leg_index: Option<usize>,
+    /// Flight fields — set on generated per-leg flight components, null
+    /// otherwise (including legacy single-flight components).
+    pub flight_id: Option<Uuid>,
+    pub flight_number: Option<String>,
+    pub departure_date: Option<DateTime<Utc>>,
+    pub origin: Option<String>,
+    pub destination: Option<String>,
+    pub cabin: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -76,6 +90,13 @@ impl OfferComponentResponse {
             price: component.price,
             currency: component.currency.clone(),
             attributes: component.attributes.clone(),
+            leg_index: component.leg_index,
+            flight_id: component.flight_id,
+            flight_number: component.flight_number.clone(),
+            departure_date: component.departure_date,
+            origin: component.origin.clone(),
+            destination: component.destination.clone(),
+            cabin: component.cabin.clone(),
             created_at: component.created_at,
         }
     }
