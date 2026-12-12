@@ -3,6 +3,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
 };
 use futures::stream::{self, Stream};
+use futures::StreamExt;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -15,8 +16,7 @@ pub async fn sse_handler(
         Ok(Event::default()
             .data("heartbeat")
             .retry(Duration::from_secs(15)))
-    })
-    .throttle(Duration::from_secs(15));
+    });
 
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }

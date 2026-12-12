@@ -15,7 +15,7 @@ thiserror.workspace = true
 sqlx.workspace = true
 redis.workspace = true
 async-trait.workspace = true
-jsonwebtoken = "9"
+jsonwebtoken = "12"
 jwks = { version = "0.8", features = ["http"] }
 axum-extra = { version = "0.9", features = ["cookie-private"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "limit"] }
@@ -23,7 +23,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics = "0.21"
 metrics-exporter-prometheus = "0.13"
-utoipa = { version = "4", features = ["axum_extras"] }
+utoipa = { version = "4", features = ["axum_extras", "default"] }
 utoipa-swagger-ui = "5"
 tower_governor = { version = "0.8", features = ["axum"] }
 governor = { version = "0.6", features = ["std"] }
+anyhow = "1"
+futures = "0.3"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }

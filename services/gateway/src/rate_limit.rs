@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{ConnectInfo, State},
@@ -6,32 +8,53 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use governor::{Quota, RateLimiter};
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 
 #[derive(Clone)]
 pub struct RateLimitLayer {
-    limiter: Arc<
-        RateLimiter<
-            std::sync::Mutex<()>,
-            governor::state::InMemoryState,
-            governor::clock::DefaultClock,
-        >,
-    >,
+    limiter: Arc<RateLimiter>,
+}
+
+#[derive(Clone)]
+pub struct RateLimiter {
+    requests: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    max_requests: u32,
+    window: Duration,
+}
+
+impl RateLimiter {
+    pub fn new(max_requests: u32, window: Duration) -> Self {
+        Self {
+            requests: Arc::new(Mutex::new(HashMap::new())),
+            max_requests,
+            window,
+        }
+    }
+
+    pub fn check(&self, key: &str) -> bool {
+        let mut requests = self.requests.lock().unwrap();
+        let now = Instant::now();
+
+        // Clean old entries
+        requests.retain(|_, (_, time)| now.duration_since(*time) < self.window);
+
+        let entry = requests.entry(key.to_string()).or_insert((0, now));
+
+        if entry.0 >= self.max_requests {
+            false
+        } else {
+            entry.0 += 1;
+            entry.1 = now;
+            true
+        }
+    }
 }
 
 impl RateLimitLayer {
-    pub fn new(
-        limiter: Arc<
-            RateLimiter<
-                std::sync::Mutex<()>,
-                governor::state::InMemoryState,
-                governor::clock::DefaultClock,
-            >,
-        >,
-    ) -> Self {
-        Self { limiter }
+    pub fn new(max_requests: u32, window: Duration) -> Self {
+        Self {
+            limiter: Arc::new(RateLimiter::new(max_requests, window)),
+        }
     }
 }
 
@@ -49,13 +72,7 @@ impl<S> tower::Layer<S> for RateLimitLayer {
 #[derive(Clone)]
 pub struct RateLimitMiddleware<S> {
     inner: S,
-    limiter: Arc<
-        RateLimiter<
-            std::sync::Mutex<()>,
-            governor::state::InMemoryState,
-            governor::clock::DefaultClock,
-        >,
-    >,
+    limiter: Arc<RateLimiter>,
 }
 
 impl<S, B> tower::Service<axum::http::Request<B>> for RateLimitMiddleware<S>
@@ -78,14 +95,11 @@ where
     }
 
     fn call(&mut self, mut request: axum::http::Request<B>) -> Self::Future {
-        // Check rate limit
-        let limiter = self.limiter.clone();
-
         // Extract client identifier (API key or IP)
         let client_id = extract_client_id(&request);
 
         // Try to check rate limit
-        let allowed = limiter.check_key(&client_id).is_ok();
+        let allowed = self.limiter.check(&client_id);
 
         if !allowed {
             return Box::pin(async move {
@@ -116,28 +130,15 @@ fn extract_client_id<B>(request: &axum::http::Request<B>) -> String {
     if let Some(auth) = request.headers().get("Authorization") {
         if let Ok(auth_str) = auth.to_str() {
             if auth_str.starts_with("Bearer ") {
-                return format!("user:{}", &auth_str[7..20]); // Truncate for privacy
+                return format!("user:{}", &auth_str[7..20.min(auth_str.len())]);
             }
         }
     }
 
-    // Fall back to IP address
+    // Fall back to IP address (from extension)
     request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|addr| format!("ip:{}", addr.0))
         .unwrap_or_else(|| "unknown".to_string())
-}
-
-pub fn create_rate_limiter(
-    requests_per_minute: u32,
-) -> Arc<
-    RateLimiter<
-        std::sync::Mutex<()>,
-        governor::state::InMemoryState,
-        governor::clock::DefaultClock,
-    >,
-> {
-    let quota = Quota::per_minute(NonZeroU32::new(requests_per_minute).unwrap());
-    Arc::new(RateLimiter::direct(quota))
 }

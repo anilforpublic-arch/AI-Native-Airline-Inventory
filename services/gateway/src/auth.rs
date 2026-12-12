@@ -71,15 +71,13 @@ pub async fn verify_token(
         .kid
         .ok_or_else(|| anyhow::anyhow!("Missing key ID in token header"))?;
 
-    // Get the key from JWKS
-    let key = jwks
+    // Get the key from JWKS (Jwks has a `keys` HashMap field)
+    let jwk = jwks
+        .keys
         .get(&kid)
-        .await
-        .context("Failed to fetch JWKS")?
         .ok_or_else(|| anyhow::anyhow!("Key not found in JWKS: {}", kid))?;
 
-    let decoding_key = DecodingKey::from_rsa_components(&key.n, &key.e)
-        .context("Failed to create decoding key")?;
+    let decoding_key = jwk.decoding_key.clone();
 
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_audience(&[&config.audience]);

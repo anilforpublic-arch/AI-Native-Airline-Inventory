@@ -36,7 +36,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid"
 async-trait = "0.1"
 jsonschema = "0.20"
 redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
-jsonwebtoken = "9"
+jsonwebtoken = "12"
 jwks = { version = "0.8", features = ["http"] }
 axum-extra = { version = "0.9", features = ["cookie-private"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "limit"] }
