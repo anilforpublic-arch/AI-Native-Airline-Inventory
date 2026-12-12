@@ -29,8 +29,11 @@ impl TestJwksClient {
             .as_secs() as usize;
         let claims = Claims {
             sub: customer_id.to_string(),
+            iss: "https://auth.airline.com".to_string(),
+            aud: "airline-api".to_string(),
             exp: now + 3600,
             iat: now,
+            roles: vec!["customer".to_string()],
         };
         encode(&Header::default(), &claims, &self.encoding_key).unwrap()
     }

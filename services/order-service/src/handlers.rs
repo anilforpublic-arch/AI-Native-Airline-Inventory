@@ -3,6 +3,7 @@
 //!
 //! Error codes are lowercase snake_case per DD-07.
 
+use crate::RejectionJson;
 use axum::{
     extract::{Path, Query, Request, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
@@ -116,10 +117,12 @@ pub mod auth {
     /// Uses `sub` as customer identity, not a separate `customer_id` claim
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Claims {
-        pub sub: String, // subject (customer_id as UUID string)
-        pub exp: usize,  // expiration
-        pub iat: usize,  // issued at
-                         // aud/iss handled by validation
+        pub sub: String,        // subject (customer_id as UUID string)
+        pub iss: String,        // issuer
+        pub aud: String,        // audience
+        pub exp: usize,         // expiration
+        pub iat: usize,         // issued at
+        pub roles: Vec<String>, // roles from gateway token
     }
 
     /// JWKS client trait for verifying tokens
@@ -141,10 +144,10 @@ pub mod auth {
         pub async fn new(jwks_url: &str) -> Result<Self, reqwest::Error> {
             let response = reqwest::get(jwks_url).await?;
             let jwks: JwkSet = response.json().await?;
-            // Gateway's auth config: issuer is the auth endpoint, audience is service name
+            // Use same env vars as gateway (services/gateway/src/auth.rs:22-24)
             let issuer =
-                std::env::var("JWT_ISSUER").unwrap_or_else(|_| "http://localhost:8080".into());
-            let audience = std::env::var("JWT_AUDIENCE").unwrap_or_else(|_| "order-service".into());
+                std::env::var("AUTH_ISSUER").unwrap_or_else(|_| "https://auth.airline.com".into());
+            let audience = std::env::var("AUTH_AUDIENCE").unwrap_or_else(|_| "airline-api".into());
             Ok(Self {
                 jwks: Arc::new(jwks),
                 issuer,
@@ -262,7 +265,7 @@ pub async fn auth_middleware(
 /// Create order (converts accepted offer's hold into an order; PRD §3.4)
 pub async fn create_order(
     State(state): State<AppState>,
-    Json(req): Json<OrderCreateRequest>,
+    RejectionJson(req): RejectionJson<OrderCreateRequest>,
 ) -> Response {
     // Validate required customer_id field
     let customer_id = match req.customer_id {
@@ -324,9 +327,38 @@ pub async fn list_orders(
 /// Update order (status / payment status / ticket number, optimistic concurrency)
 pub async fn update_order(
     State(state): State<AppState>,
+    Authenticated(auth): Authenticated,
     Path(order_id): Path<Uuid>,
-    Json(req): Json<OrderUpdateRequest>,
+    RejectionJson(req): RejectionJson<OrderUpdateRequest>,
 ) -> Response {
+    let caller_id = match auth.sub.parse::<Uuid>() {
+        Ok(id) => id,
+        Err(_) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "invalid subject claim in token".to_string(),
+            );
+        }
+    };
+
+    // First check ownership by fetching the order
+    match state.store.get_order(order_id).await {
+        Ok(Some((record, _))) => {
+            if record.order.customer_id != Some(caller_id) {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "caller does not own this order".to_string(),
+                );
+            }
+        }
+        Ok(None) => {
+            return map_order_error(OrderError::NotFound(order_id));
+        }
+        Err(err) => return map_order_error(err),
+    }
+
     match state.store.update_order(order_id, req).await {
         Ok(record) => {
             // Response shape includes passengers; refetch for completeness
@@ -344,7 +376,7 @@ pub async fn update_order(
 /// Mock payment authorization (PRD §3.4.1, §14.4 D8; contract /v1/payments/mock/authorize)
 pub async fn mock_payment_authorize(
     State(state): State<AppState>,
-    Json(req): Json<MockPaymentAuthorizeRequest>,
+    RejectionJson(req): RejectionJson<MockPaymentAuthorizeRequest>,
 ) -> Response {
     match state.store.authorize_payment(req).await {
         Ok((record, payment)) => {
@@ -367,7 +399,7 @@ pub async fn cancel_order(
     State(state): State<AppState>,
     Authenticated(auth): Authenticated,
     Path(order_id): Path<Uuid>,
-    Json(req): Json<OrderCancelRequest>,
+    RejectionJson(req): RejectionJson<OrderCancelRequest>,
 ) -> Response {
     let caller_id = match auth.sub.parse::<Uuid>() {
         Ok(id) => id,
@@ -410,7 +442,7 @@ pub async fn refund_order(
     State(state): State<AppState>,
     Authenticated(auth): Authenticated,
     Path(order_id): Path<Uuid>,
-    Json(req): Json<OrderRefundRequest>,
+    RejectionJson(req): RejectionJson<OrderRefundRequest>,
 ) -> Response {
     let caller_id = match auth.sub.parse::<Uuid>() {
         Ok(id) => id,
