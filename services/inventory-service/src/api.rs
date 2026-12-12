@@ -283,3 +283,105 @@ pub struct EquipmentSwapResultView {
     pub invariant_violations: Vec<ViolationView>,
     pub recalculated_flights: u32,
 }
+
+// -- Baseline forecasts (OpenAPI Forecast / ForecastPage / ODForecast /
+//    ODForecastPage) ----------------------------------------------------------
+
+/// Query params for `GET /v1/forecasts`. Dates and `flight_id` arrive as
+/// strings and are parsed in the handler so failures return the DD-07
+/// `{code, message}` shape (400 `invalid_request`), like `list_flights`.
+#[derive(Debug, Deserialize)]
+pub struct ForecastListQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub flight_id: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+}
+
+/// Query params for `GET /v1/od-forecasts` (same parsing convention).
+#[derive(Debug, Deserialize)]
+pub struct OdForecastListQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub origin: Option<String>,
+    pub destination: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ForecastView {
+    pub id: Uuid,
+    pub flight_id: Uuid,
+    pub forecast_date: NaiveDate,
+    pub cabin: String,
+    pub predicted_bookings: u32,
+    pub predicted_load_factor: f64,
+    pub confidence_lower: f64,
+    pub confidence_upper: f64,
+    pub model_version: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ForecastView {
+    pub fn from_data(data: &crate::forecasts::ForecastData) -> Self {
+        Self {
+            id: data.id,
+            flight_id: data.flight_id,
+            forecast_date: data.forecast_date,
+            cabin: data.cabin.clone(),
+            predicted_bookings: data.predicted_bookings,
+            predicted_load_factor: data.predicted_load_factor,
+            confidence_lower: data.confidence_lower,
+            confidence_upper: data.confidence_upper,
+            model_version: data.model_version.clone(),
+            created_at: data.created_at,
+            updated_at: data.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ForecastPageView {
+    pub items: Vec<ForecastView>,
+    pub next_cursor: Option<String>,
+}
+
+/// O&D view exposes `origin`/`destination` (contract schema); the stored
+/// `od_pair_id` never leaks.
+#[derive(Debug, Serialize)]
+pub struct OdForecastView {
+    pub id: Uuid,
+    pub origin: String,
+    pub destination: String,
+    pub departure_date: NaiveDate,
+    pub cabin: String,
+    pub predicted_pax: u32,
+    pub confidence_lower: f64,
+    pub confidence_upper: f64,
+    pub model_version: String,
+}
+
+impl OdForecastView {
+    pub fn from_data(data: &crate::forecasts::OdForecastData) -> Self {
+        Self {
+            id: data.id,
+            origin: data.origin.clone(),
+            destination: data.destination.clone(),
+            departure_date: data.departure_date,
+            cabin: data.cabin.clone(),
+            predicted_pax: data.predicted_pax,
+            confidence_lower: data.confidence_lower,
+            confidence_upper: data.confidence_upper,
+            model_version: data.model_version.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct OdForecastPageView {
+    pub items: Vec<OdForecastView>,
+    pub next_cursor: Option<String>,
+}

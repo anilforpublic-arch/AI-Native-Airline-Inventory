@@ -1,12 +1,13 @@
 pub mod api;
 pub mod flights;
+pub mod forecasts;
 pub mod handlers;
 pub mod postgres;
 pub mod redis;
 pub mod seed;
 pub mod store;
 
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::Router;
 
 use crate::store::AppState;
@@ -58,5 +59,9 @@ pub fn router(state: AppState) -> Router {
             "/v1/inventory/ancillary-caps/restore",
             post(handlers::restore_ancillary),
         )
+        // Baseline demand forecasts (read-only, D15): GET only — writes are
+        // generation-only (seed / flight mutations), never via these routes.
+        .route("/v1/forecasts", get(handlers::list_forecasts))
+        .route("/v1/od-forecasts", get(handlers::list_od_forecasts))
         .with_state(state)
 }

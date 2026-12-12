@@ -7,8 +7,10 @@ use chrono::{NaiveDate, NaiveTime};
 use crate::api::{
     AncillaryCapView, AncillaryConsumeRequest, AvailabilityRequest, AvailabilityResponse,
     ConfirmHoldRequest, EquipmentSwapRequest, EquipmentSwapResultView, ErrorBody,
-    FlightCreateRequest, FlightListQuery, FlightPageView, FlightView, HoldCreateRequest,
-    HoldListQuery, LegAvailability, RecordView, SeatHoldView, ViolationView,
+    FlightCreateRequest, FlightListQuery, FlightPageView, FlightView, ForecastListQuery,
+    ForecastPageView, ForecastView, HoldCreateRequest, HoldListQuery, LegAvailability,
+    OdForecastListQuery, OdForecastPageView, OdForecastView, RecordView, SeatHoldView,
+    ViolationView,
 };
 use crate::flights::{EquipmentSwapData, FlightCreateData};
 use crate::store::{
@@ -419,6 +421,94 @@ pub async fn equipment_swap(
             };
             (status, Json(view)).into_response()
         }
+        Err(err) => map_store_error(err),
+    }
+}
+
+// -- Baseline demand forecast handlers (read-only, D15) ----------------------
+
+fn parse_forecast_date(value: Option<&str>, field: &str) -> Result<Option<NaiveDate>, Response> {
+    match value {
+        Some(value) => match parse_flight_date(value, field) {
+            Ok(date) => Ok(Some(date)),
+            Err(response) => Err(response),
+        },
+        None => Ok(None),
+    }
+}
+
+/// GET /v1/forecasts — leg-level baseline forecasts. No-match filters return
+/// an empty page (200), never 404; malformed input is 400 `invalid_request`.
+pub async fn list_forecasts(
+    State(state): State<AppState>,
+    Query(query): Query<ForecastListQuery>,
+) -> Response {
+    let flight_id = match query.flight_id.as_deref() {
+        Some(value) => match value.parse::<uuid::Uuid>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("flight_id '{value}' is not a valid uuid"),
+                )
+            }
+        },
+        None => None,
+    };
+    let date_from = match parse_forecast_date(query.date_from.as_deref(), "date_from") {
+        Ok(date) => date,
+        Err(response) => return response,
+    };
+    let date_to = match parse_forecast_date(query.date_to.as_deref(), "date_to") {
+        Ok(date) => date,
+        Err(response) => return response,
+    };
+    let store_query = crate::forecasts::ForecastListQuery {
+        cursor: query.cursor.clone(),
+        limit: query.limit,
+        flight_id,
+        date_from,
+        date_to,
+    };
+    match state.store.list_forecasts(&store_query).await {
+        Ok(page) => Json(ForecastPageView {
+            items: page.items.iter().map(ForecastView::from_data).collect(),
+            next_cursor: page.next_cursor,
+        })
+        .into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// GET /v1/od-forecasts — O&D baseline forecasts (origin/destination are the
+/// pair's stored values; `od_pair_id` is never exposed).
+pub async fn list_od_forecasts(
+    State(state): State<AppState>,
+    Query(query): Query<OdForecastListQuery>,
+) -> Response {
+    let date_from = match parse_forecast_date(query.date_from.as_deref(), "date_from") {
+        Ok(date) => date,
+        Err(response) => return response,
+    };
+    let date_to = match parse_forecast_date(query.date_to.as_deref(), "date_to") {
+        Ok(date) => date,
+        Err(response) => return response,
+    };
+    let store_query = crate::forecasts::OdForecastListQuery {
+        cursor: query.cursor.clone(),
+        limit: query.limit,
+        origin: query.origin.clone(),
+        destination: query.destination.clone(),
+        date_from,
+        date_to,
+    };
+    match state.store.list_od_forecasts(&store_query).await {
+        Ok(page) => Json(OdForecastPageView {
+            items: page.items.iter().map(OdForecastView::from_data).collect(),
+            next_cursor: page.next_cursor,
+        })
+        .into_response(),
         Err(err) => map_store_error(err),
     }
 }
