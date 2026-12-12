@@ -114,65 +114,65 @@ def with_lock(job_id: str, fn):
 
 
 def advance(job_id: str, target: str) -> None:
-    def _do(job: Job, fp) -> None:
-        if target not in TRANSITIONS.get(job.stage, []):
-            die(f"illegal transition {job.stage} -> {target}")
-        if target == "intake":
+    def _do(job: Job, fp, t=target) -> None:
+        if t not in TRANSITIONS.get(job.stage, []):
+            die(f"illegal transition {job.stage} -> {t}")
+        if t == "intake":
             if job.stage != "new":
                 die("intake only from new")
-        elif target == "routing":
+        elif t == "routing":
             if not job.intake or job.intake.get("DECISION") != "ACCEPT":
                 die("routing needs ACCEPT intake")
-        elif target == "spec":
+        elif t == "spec":
             if not job.intake:
                 die("spec needs intake")
-        elif target == "build":
+        elif t == "build":
             if not job.branch:
                 die("build needs branch")
-        elif target == "gate":
+        elif t == "gate":
             if job.round < 1:
                 die("gate needs round >= 1")
-        elif target == "review":
+        elif t == "review":
             if not job.reviewers:
                 die("review needs reviewers")
-        elif target == "approve":
+        elif t == "approve":
             if job.round >= MAX_ROUNDS:
-                target = "needs-human"
-        elif target == "merge":
+                t = "needs-human"
+        elif t == "merge":
             if job.pr is None:
                 die("merge needs PR number")
-        elif target == "rejected":
+        elif t == "rejected":
             pass
-        elif target == "needs-info":
+        elif t == "needs-info":
             pass
-        elif target == "needs-human":
+        elif t == "needs-human":
             pass
 
         old = job.stage
-        job.stage = target
+        job.stage = t
 
-        if target == "routing":
+        if t == "routing":
             job.round = 1
             job.started = time.time()
             job.branch = f"factory/{job.id}"
             job.worktree = str(FACTORY / ".worktrees" / job.id)
-        elif target == "spec":
+        elif t == "spec":
             pass
-        elif target == "build":
+        elif t == "build":
             pass
-        elif target == "gate":
+        elif t == "gate":
             pass
-        elif target == "review":
+        elif t == "review":
             pass
-        elif target == "approve":
+        elif t == "approve":
             pass
-        elif target == "merge":
+        elif t == "merge":
             pass
-        elif target == "needs-human":
+        elif t == "needs-human":
             pass
 
-        if old != target:
-            run_transition_hooks(job, old, target)
+        if old != t:
+            run_transition_hooks(job, old, t)
 
     with_lock(job_id, _do)
 
