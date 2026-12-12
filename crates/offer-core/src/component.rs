@@ -26,6 +26,26 @@ pub struct OfferComponent {
     pub price: f64,
     pub currency: String,
     pub attributes: BTreeMap<String, serde_json::Value>,
+    /// 0-based position in the offer's `itinerary_legs` this component
+    /// belongs to; `None` for untied components (whole itinerary / legacy).
+    /// Defaulted so component JSON stored before multi-leg offers existed
+    /// still deserializes.
+    #[serde(default)]
+    pub leg_index: Option<usize>,
+    /// Flight fields, set on generated per-leg flight components only.
+    /// Defaulted for the same backward-compatibility reason as `leg_index`.
+    #[serde(default)]
+    pub flight_id: Option<Uuid>,
+    #[serde(default)]
+    pub flight_number: Option<String>,
+    #[serde(default)]
+    pub departure_date: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub destination: Option<String>,
+    #[serde(default)]
+    pub cabin: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -46,6 +66,13 @@ impl OfferComponent {
             price,
             currency,
             attributes,
+            leg_index: None,
+            flight_id: None,
+            flight_number: None,
+            departure_date: None,
+            origin: None,
+            destination: None,
+            cabin: None,
             created_at: Utc::now(),
         }
     }
@@ -67,6 +94,13 @@ impl OfferComponent {
             price,
             currency,
             attributes,
+            leg_index: None,
+            flight_id: None,
+            flight_number: None,
+            departure_date: None,
+            origin: None,
+            destination: None,
+            cabin: None,
             created_at: Utc::now(),
         }
     }
@@ -87,6 +121,13 @@ impl OfferComponent {
             price,
             currency,
             attributes,
+            leg_index: None,
+            flight_id: None,
+            flight_number: None,
+            departure_date: None,
+            origin: None,
+            destination: None,
+            cabin: None,
             created_at: Utc::now(),
         }
     }
