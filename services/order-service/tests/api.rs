@@ -172,7 +172,7 @@ async fn cancel_transitions_created_to_cancelled() {
             Request::post(&format!("/v1/orders/{order_id}/cancel"))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "order_id": order_id, "reason": "customer request", "version": version })
+                    json!({ "order_id": order_id, "customer_id": create_body["customer_id"], "reason": "customer request", "version": version })
                         .to_string(),
                 ))
                 .unwrap(),
@@ -205,7 +205,7 @@ async fn refund_transitions_created_to_refunded() {
             Request::post(&format!("/v1/orders/{order_id}/refund"))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "order_id": order_id, "amount": 184.00, "reason": "customer request", "version": version })
+                    json!({ "order_id": order_id, "customer_id": create_body["customer_id"], "amount": 184.00, "reason": "customer request", "version": version })
                         .to_string(),
                 ))
                 .unwrap(),
@@ -227,7 +227,7 @@ async fn cancel_nonexistent_order_returns_404() {
             Request::post(&format!("/v1/orders/{missing}/cancel"))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "order_id": missing, "reason": "nope", "version": 1 }).to_string(),
+                    json!({ "order_id": missing, "customer_id": "00000000-0000-4000-8000-000000000020", "reason": "nope", "version": 1 }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -258,7 +258,7 @@ async fn cancel_stale_version_returns_409() {
             Request::post(&format!("/v1/orders/{order_id}/cancel"))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "order_id": order_id, "reason": "stale", "version": 999 }).to_string(),
+                    json!({ "order_id": order_id, "customer_id": create_body["customer_id"], "reason": "stale", "version": 999 }).to_string(),
                 ))
                 .unwrap(),
         )

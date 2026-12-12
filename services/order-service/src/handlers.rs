@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::api::{
     ErrorBody, MockPaymentAuthorizeRequest, MockPaymentAuthorizeResponse, OrderCancelRequest,
-    OrderListQuery, OrderPage, OrderRefundRequest, OrderResponse, OrderUpdateRequest,
-    ServicingResponse,
+    OrderCreateRequest, OrderListQuery, OrderPage, OrderRefundRequest, OrderResponse,
+    OrderUpdateRequest, ServicingResponse,
 };
 use crate::store::AppState;
 
@@ -138,26 +138,18 @@ pub async fn cancel_order(
     State(state): State<AppState>,
     Path(order_id): Path<Uuid>,
     Json(req): Json<OrderCancelRequest>,
-    headers: http::HeaderMap,
 ) -> Response {
-    // Extract caller identity from headers for ownership enforcement
-    let caller_id = match headers.get(http::header::AUTHORIZATION) {
-        Some(h) => {
-            let h = h.to_str().unwrap_or("");
-            // Parse UUID from JWT or session - in this service we use X-Caller-ID header
-            // For now, fall back to order_id if no auth header (legacy)
-            h.parse::<Uuid>().ok()
-        }
-        None => None,
-    };
-
     match state
         .store
-        .cancel_order(crate::api::order_core::OrderCancelRequest {
-            order_id,
-            reason: req.reason,
-            version: req.version,
-        }, caller_id)
+        .cancel_order(
+            crate::api::OrderCancelRequest {
+                order_id,
+                customer_id: req.customer_id,
+                reason: req.reason,
+                version: req.version,
+            },
+            req.customer_id,
+        )
         .await
     {
         Ok(record) => (
@@ -182,12 +174,16 @@ pub async fn refund_order(
 ) -> Response {
     match state
         .store
-        .refund_order(crate::api::OrderRefundRequest {
-            order_id,
-            amount: req.amount,
-            reason: req.reason,
-            version: req.version,
-        })
+        .refund_order(
+            crate::api::OrderRefundRequest {
+                order_id,
+                customer_id: req.customer_id,
+                amount: req.amount,
+                reason: req.reason,
+                version: req.version,
+            },
+            req.customer_id,
+        )
         .await
     {
         Ok(record) => (

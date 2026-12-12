@@ -108,10 +108,18 @@ pub trait OrderStore: Send + Sync {
     ) -> Result<(OrderRecord, order_core::MockPaymentResponse)>;
 
     /// Cancel an order (FR-ORD servicing). Caller must own the order.
-    async fn cancel_order(&self, req: crate::api::OrderCancelRequest, caller_id: Uuid) -> Result<OrderRecord>;
+    async fn cancel_order(
+        &self,
+        req: crate::api::OrderCancelRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord>;
 
     /// Refund an order (FR-ORD servicing). Caller must own the order.
-    async fn refund_order(&self, req: crate::api::OrderRefundRequest, caller_id: Uuid) -> Result<OrderRecord>;
+    async fn refund_order(
+        &self,
+        req: crate::api::OrderRefundRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord>;
 }
 
 /// Shared construction of itinerary legs from a create/change request.
@@ -440,7 +448,11 @@ impl OrderStore for MemoryStore {
         Ok((record, response))
     }
 
-    async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord> {
+    async fn cancel_order(
+        &self,
+        req: crate::api::OrderCancelRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut orders = self.orders.write().await;
         let record = orders
             .get_mut(&req.order_id)
@@ -451,6 +463,13 @@ impl OrderStore for MemoryStore {
                 "Version conflict: expected {}, got {}",
                 record.order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if record.order.customer_id != Some(caller_id) {
+            return Err(OrderError::Validation(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         record.order.transition_status(OrderStatus::Cancelled)?;
@@ -467,7 +486,11 @@ impl OrderStore for MemoryStore {
         Ok(record.clone())
     }
 
-    async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord> {
+    async fn refund_order(
+        &self,
+        req: crate::api::OrderRefundRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut orders = self.orders.write().await;
         let record = orders
             .get_mut(&req.order_id)
@@ -478,6 +501,13 @@ impl OrderStore for MemoryStore {
                 "Version conflict: expected {}, got {}",
                 record.order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if record.order.customer_id != Some(caller_id) {
+            return Err(OrderError::Validation(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         record.order.transition_status(OrderStatus::Refunded)?;
@@ -1100,7 +1130,11 @@ impl OrderStore for PostgresStore {
         Ok((record, response))
     }
 
-    async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord> {
+    async fn cancel_order(
+        &self,
+        req: crate::api::OrderCancelRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut tx = self
             .pool
             .begin()
@@ -1123,6 +1157,13 @@ impl OrderStore for PostgresStore {
                 "Version conflict: expected {}, got {}",
                 order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if order.customer_id != Some(caller_id) {
+            return Err(OrderError::Validation(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         order.transition_status(OrderStatus::Cancelled)?;
@@ -1160,7 +1201,11 @@ impl OrderStore for PostgresStore {
         Ok(OrderRecord { order })
     }
 
-    async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord> {
+    async fn refund_order(
+        &self,
+        req: crate::api::OrderRefundRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut tx = self
             .pool
             .begin()
@@ -1183,6 +1228,13 @@ impl OrderStore for PostgresStore {
                 "Version conflict: expected {}, got {}",
                 order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if order.customer_id != Some(caller_id) {
+            return Err(OrderError::Validation(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         order.transition_status(OrderStatus::Refunded)?;

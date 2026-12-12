@@ -1,6 +1,5 @@
 /// Order Service API types
 /// PRD §3.4, §4.6.5
-
 use chrono::{DateTime, Utc};
 use order_core::{
     ItineraryLeg, ItineraryLegCreate, OrderItem, OrderOffer, OrderPaymentStatus, OrderStatus,
