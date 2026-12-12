@@ -181,7 +181,7 @@ State note: order-service now has full route surface (`/v1/orders` GET/POST, `/v
 
 | ID | Feature (short) | Phase | Status | Detail / remaining work | Owner |
 |---|---|---|---|---|---|
-| FR-RM-01 | Forecasts per flight/cabin/day + OD_Forecast | MVP | Gap | tables in migrations; no rm/forecast service (port 8085), no producer | N11 |
+| FR-RM-01 | Forecasts per flight/cabin/day + OD_Forecast | MVP | Baseline (`baseline-v1`) | deterministic capacity×day-of-week forecaster in inventory-service generates leg (forecasts) + O&D (od_forecasts) rows and serves GET /v1/forecasts + GET /v1/od-forecasts (AC-27); trained models/MLflow remain follow-ups | N11 follow-up |
 | FR-RM-02 | Forecast features | MVP | Gap | no Python service | N11 |
 | FR-RM-03 | 365-day horizon, daily, CIs | MVP | Gap | — | N11 |
 | FR-RM-04 | Dynamic availability optimization | MVP | Gap | — | N11 |
