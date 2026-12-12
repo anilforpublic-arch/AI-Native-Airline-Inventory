@@ -4,7 +4,7 @@
 //! Error codes are lowercase snake_case per DD-07.
 
 use axum::{
-    extract::{FromRequestParts, Path, Query, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -112,13 +112,14 @@ pub mod auth {
     use axum::extract::FromRequestParts;
     use std::sync::Arc;
 
-    /// JWT claims structure
+    /// JWT claims structure - matches gateway TokenClaims
+    /// Uses `sub` as customer identity, not a separate `customer_id` claim
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Claims {
-        pub sub: String,       // subject (customer_id)
-        pub customer_id: Uuid, // explicit customer_id claim
-        pub exp: usize,        // expiration
-        pub iat: usize,        // issued at
+        pub sub: String, // subject (customer_id as UUID string)
+        pub exp: usize,  // expiration
+        pub iat: usize,  // issued at
+                         // aud/iss handled by validation
     }
 
     /// JWKS client trait for verifying tokens
@@ -128,17 +129,26 @@ pub mod auth {
     }
 
     /// Production JWKS client using RS256 and JWKS endpoint
+    /// Mirrors gateway's JWKS handling with proper issuer/audience validation
     #[derive(Clone)]
     pub struct ProductionJwksClient {
         jwks: Arc<JwkSet>,
+        issuer: String,
+        audience: String,
     }
 
     impl ProductionJwksClient {
         pub async fn new(jwks_url: &str) -> Result<Self, reqwest::Error> {
             let response = reqwest::get(jwks_url).await?;
             let jwks: JwkSet = response.json().await?;
+            // Gateway's auth config: issuer is the auth endpoint, audience is service name
+            let issuer =
+                std::env::var("JWT_ISSUER").unwrap_or_else(|_| "http://localhost:8080".into());
+            let audience = std::env::var("JWT_AUDIENCE").unwrap_or_else(|_| "order-service".into());
             Ok(Self {
                 jwks: Arc::new(jwks),
+                issuer,
+                audience,
             })
         }
 
@@ -163,7 +173,11 @@ pub mod auth {
 
             let mut validation = Validation::new(Algorithm::RS256);
             validation.validate_exp = true;
-            validation.validate_aud = false;
+            validation.validate_aud = true;
+            validation.set_issuer(&[&self.issuer]);
+            validation.set_audience(&[&self.audience]);
+            // Allow some clock skew
+            validation.leeway = 60;
 
             let token_data = decode::<Claims>(token, &decoding_key, &validation)
                 .map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -199,36 +213,16 @@ pub mod auth {
             parts: &mut axum::http::request::Parts,
             _state: &S,
         ) -> Result<Self, Self::Rejection> {
-            let headers = &parts.headers;
-            let token = extract_bearer_token(headers).map_err(|_| {
+            // Read the Authenticated claims inserted by auth_middleware
+            let claims = parts.extensions.get::<Authenticated>().ok_or_else(|| {
                 error_response(
                     StatusCode::UNAUTHORIZED,
                     "unauthorized",
-                    "missing or invalid Authorization header".to_string(),
+                    "missing authentication".to_string(),
                 )
             })?;
 
-            // JWKS client should be in extensions (set by middleware)
-            let jwks_client = parts
-                .extensions
-                .get::<Arc<dyn JwksClient>>()
-                .ok_or_else(|| {
-                    error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        "JWKS client not configured".to_string(),
-                    )
-                })?;
-
-            let claims = jwks_client.verify_token(&token).await.map_err(|_| {
-                error_response(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthorized",
-                    "invalid or expired token".to_string(),
-                )
-            })?;
-
-            Ok(Authenticated(claims))
+            Ok(claims.clone())
         }
     }
 }
@@ -259,8 +253,8 @@ pub async fn auth_middleware(
         )
     })?;
 
-    request.extensions_mut().insert(Authenticated(claims));
-    request.extensions_mut().insert(jwks_client);
+    // Insert Authenticated claims for the extractor to read
+    request.extensions_mut().insert(auth::Authenticated(claims));
 
     Ok(next.run(request).await)
 }
@@ -375,7 +369,16 @@ pub async fn cancel_order(
     Path(order_id): Path<Uuid>,
     Json(req): Json<OrderCancelRequest>,
 ) -> Response {
-    let caller_id = auth.customer_id;
+    let caller_id = match auth.sub.parse::<Uuid>() {
+        Ok(id) => id,
+        Err(_) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "invalid subject claim in token".to_string(),
+            );
+        }
+    };
     match state
         .store
         .cancel_order(
@@ -409,7 +412,16 @@ pub async fn refund_order(
     Path(order_id): Path<Uuid>,
     Json(req): Json<OrderRefundRequest>,
 ) -> Response {
-    let caller_id = auth.customer_id;
+    let caller_id = match auth.sub.parse::<Uuid>() {
+        Ok(id) => id,
+        Err(_) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "invalid subject claim in token".to_string(),
+            );
+        }
+    };
     match state
         .store
         .refund_order(

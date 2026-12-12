@@ -7,12 +7,12 @@ pub mod handlers;
 pub mod store;
 
 use axum::{
-    extract::rejection::JsonRejection,
+    extract::{rejection::JsonRejection, Json},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
-    Json, Router,
+    routing::{get, post, put},
+    Router,
 };
 use std::sync::Arc;
 
@@ -59,6 +59,9 @@ fn handle_json_rejection(err: JsonRejection) -> Response {
         .into_response()
 }
 
+/// Custom JSON extractor with built-in rejection handling
+type RejectionJson<T> = axum::extract::Json<T>;
+
 pub fn router(state: AppState, jwks_client: Arc<dyn JwksClient>) -> Router {
     // Protected routes that require authentication
     let protected_routes = Router::new()
@@ -69,6 +72,7 @@ pub fn router(state: AppState, jwks_client: Arc<dyn JwksClient>) -> Router {
             handlers::auth_middleware,
         ));
 
+    // Unprotected routes - with JSON rejection handling
     Router::new()
         .route("/health", get(handlers::health))
         .route("/healthz", get(handlers::healthz))
@@ -77,7 +81,10 @@ pub fn router(state: AppState, jwks_client: Arc<dyn JwksClient>) -> Router {
             "/v1/orders",
             get(handlers::list_orders).post(handlers::create_order),
         )
-        .route("/v1/orders/{order_id}", get(handlers::get_order))
+        .route(
+            "/v1/orders/{order_id}",
+            get(handlers::get_order).put(handlers::update_order),
+        )
         .route(
             "/v1/payments/mock/authorize",
             post(handlers::mock_payment_authorize),

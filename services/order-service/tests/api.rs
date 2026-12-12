@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use jsonwebtoken::{encode, EncodingKey, Header};
-use order_service::handlers::auth::{Claims, JwksClient, ProductionJwksClient};
+use order_service::handlers::auth::{Claims, JwksClient};
 use order_service::router;
 use order_service::store::AppState;
 use serde_json::{json, Value};
@@ -29,7 +29,6 @@ impl TestJwksClient {
             .as_secs() as usize;
         let claims = Claims {
             sub: customer_id.to_string(),
-            customer_id,
             exp: now + 3600,
             iat: now,
         };
