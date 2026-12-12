@@ -24,6 +24,11 @@ fn post_json(uri: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
+/// Owner customer_id used by `order_payload()`.
+const CUSTOMER_ID: &str = "00000000-0000-4000-8000-000000000020";
+/// A different customer who does not own the order.
+const OTHER_CUSTOMER_ID: &str = "00000000-0000-4000-8000-000000000021";
+
 fn order_payload() -> Value {
     json!({
         "order_id": "ORD-1001",
@@ -171,8 +176,9 @@ async fn cancel_transitions_created_to_cancelled() {
         .oneshot(
             Request::post(&format!("/v1/orders/{order_id}/cancel"))
                 .header("content-type", "application/json")
+                .header("x-customer-id", CUSTOMER_ID)
                 .body(Body::from(
-                    json!({ "order_id": order_id, "customer_id": create_body["customer_id"], "reason": "customer request", "version": version })
+                    json!({ "order_id": order_id, "reason": "customer request", "version": version })
                         .to_string(),
                 ))
                 .unwrap(),
@@ -204,8 +210,9 @@ async fn refund_transitions_created_to_refunded() {
         .oneshot(
             Request::post(&format!("/v1/orders/{order_id}/refund"))
                 .header("content-type", "application/json")
+                .header("x-customer-id", CUSTOMER_ID)
                 .body(Body::from(
-                    json!({ "order_id": order_id, "customer_id": create_body["customer_id"], "amount": 184.00, "reason": "customer request", "version": version })
+                    json!({ "order_id": order_id, "amount": 184.00, "reason": "customer request", "version": version })
                         .to_string(),
                 ))
                 .unwrap(),
@@ -226,8 +233,9 @@ async fn cancel_nonexistent_order_returns_404() {
         .oneshot(
             Request::post(&format!("/v1/orders/{missing}/cancel"))
                 .header("content-type", "application/json")
+                .header("x-customer-id", CUSTOMER_ID)
                 .body(Body::from(
-                    json!({ "order_id": missing, "customer_id": "00000000-0000-4000-8000-000000000020", "reason": "nope", "version": 1 }).to_string(),
+                    json!({ "order_id": missing, "reason": "nope", "version": 1 }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -257,8 +265,9 @@ async fn cancel_stale_version_returns_409() {
         .oneshot(
             Request::post(&format!("/v1/orders/{order_id}/cancel"))
                 .header("content-type", "application/json")
+                .header("x-customer-id", CUSTOMER_ID)
                 .body(Body::from(
-                    json!({ "order_id": order_id, "customer_id": create_body["customer_id"], "reason": "stale", "version": 999 }).to_string(),
+                    json!({ "order_id": order_id, "reason": "stale", "version": 999 }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -267,4 +276,102 @@ async fn cancel_stale_version_returns_409() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body = body_json(response).await;
     assert_eq!(body["code"], "validation_error");
+}
+
+#[tokio::test]
+async fn cancel_without_caller_header_returns_401() {
+    let app = app();
+
+    let create_res = app
+        .clone()
+        .oneshot(post_json("/v1/orders", order_payload()))
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let create_body = body_json(create_res).await;
+    let order_id = create_body["id"].as_str().unwrap();
+    let version = create_body["version"].as_i64().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(&format!("/v1/orders/{order_id}/cancel"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "order_id": order_id, "reason": "customer request", "version": version })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "unauthorized");
+}
+
+#[tokio::test]
+async fn cancel_by_non_owner_returns_403() {
+    let app = app();
+
+    let create_res = app
+        .clone()
+        .oneshot(post_json("/v1/orders", order_payload()))
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let create_body = body_json(create_res).await;
+    let order_id = create_body["id"].as_str().unwrap();
+    let version = create_body["version"].as_i64().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(&format!("/v1/orders/{order_id}/cancel"))
+                .header("content-type", "application/json")
+                .header("x-customer-id", OTHER_CUSTOMER_ID)
+                .body(Body::from(
+                    json!({ "order_id": order_id, "reason": "customer request", "version": version })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn refund_by_non_owner_returns_403() {
+    let app = app();
+
+    let create_res = app
+        .clone()
+        .oneshot(post_json("/v1/orders", order_payload()))
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let create_body = body_json(create_res).await;
+    let order_id = create_body["id"].as_str().unwrap();
+    let version = create_body["version"].as_i64().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(&format!("/v1/orders/{order_id}/refund"))
+                .header("content-type", "application/json")
+                .header("x-customer-id", OTHER_CUSTOMER_ID)
+                .body(Body::from(
+                    json!({ "order_id": order_id, "amount": 184.00, "reason": "customer request", "version": version })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "forbidden");
 }

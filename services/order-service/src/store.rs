@@ -467,7 +467,7 @@ impl OrderStore for MemoryStore {
 
         // Ownership check: caller must own the order
         if record.order.customer_id != Some(caller_id) {
-            return Err(OrderError::Validation(
+            return Err(OrderError::Forbidden(
                 "caller does not own this order".to_string(),
             ));
         }
@@ -505,7 +505,7 @@ impl OrderStore for MemoryStore {
 
         // Ownership check: caller must own the order
         if record.order.customer_id != Some(caller_id) {
-            return Err(OrderError::Validation(
+            return Err(OrderError::Forbidden(
                 "caller does not own this order".to_string(),
             ));
         }
@@ -1161,7 +1161,7 @@ impl OrderStore for PostgresStore {
 
         // Ownership check: caller must own the order
         if order.customer_id != Some(caller_id) {
-            return Err(OrderError::Validation(
+            return Err(OrderError::Forbidden(
                 "caller does not own this order".to_string(),
             ));
         }
@@ -1232,7 +1232,7 @@ impl OrderStore for PostgresStore {
 
         // Ownership check: caller must own the order
         if order.customer_id != Some(caller_id) {
-            return Err(OrderError::Validation(
+            return Err(OrderError::Forbidden(
                 "caller does not own this order".to_string(),
             ));
         }

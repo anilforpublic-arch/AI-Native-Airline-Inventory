@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -35,6 +35,7 @@ fn map_order_error(err: OrderError) -> Response {
         OrderError::PaymentNotFound(_) => (StatusCode::NOT_FOUND, "payment_not_found"),
         OrderError::InsufficientInventory => (StatusCode::CONFLICT, "insufficient_inventory"),
         OrderError::Validation(_) => (StatusCode::CONFLICT, "validation_error"),
+        OrderError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
         OrderError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
 
@@ -46,6 +47,28 @@ fn map_order_error(err: OrderError) -> Response {
         }),
     )
         .into_response()
+}
+
+/// Extract the caller identity from the `X-Customer-Id` header.
+///
+/// Returns `Err` with a 401 response when the header is missing or
+/// malformed, so servicing routes never proceed unauthenticated.
+fn caller_id_from_headers(headers: &HeaderMap) -> Result<Uuid, Response> {
+    let raw = headers
+        .get("x-customer-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<Uuid>().ok());
+    match raw {
+        Some(id) => Ok(id),
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                code: "unauthorized".to_string(),
+                message: "missing or invalid X-Customer-Id header".to_string(),
+            }),
+        )
+            .into_response()),
+    }
 }
 
 /// Create order (converts accepted offer's hold into an order; PRD §3.4)
@@ -137,18 +160,22 @@ pub async fn mock_payment_authorize(
 pub async fn cancel_order(
     State(state): State<AppState>,
     Path(order_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<OrderCancelRequest>,
 ) -> Response {
+    let caller_id = match caller_id_from_headers(&headers) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     match state
         .store
         .cancel_order(
             crate::api::OrderCancelRequest {
                 order_id,
-                customer_id: req.customer_id,
                 reason: req.reason,
                 version: req.version,
             },
-            req.customer_id,
+            caller_id,
         )
         .await
     {
@@ -170,19 +197,23 @@ pub async fn cancel_order(
 pub async fn refund_order(
     State(state): State<AppState>,
     Path(order_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<OrderRefundRequest>,
 ) -> Response {
+    let caller_id = match caller_id_from_headers(&headers) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     match state
         .store
         .refund_order(
             crate::api::OrderRefundRequest {
                 order_id,
-                customer_id: req.customer_id,
                 amount: req.amount,
                 reason: req.reason,
                 version: req.version,
             },
-            req.customer_id,
+            caller_id,
         )
         .await
     {
