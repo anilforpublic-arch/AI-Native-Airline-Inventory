@@ -4,9 +4,11 @@
 //! Conventions (DD-06, DD-09):
 //! - Default bind address 0.0.0.0:8084 (order service port per decision log DD-06)
 //! - DATABASE_URL unset -> in-memory backend (same convention as inventory-service)
+//! - JWKS_URL env var for JWT verification (required for authenticated routes)
 
-use order_service::{router, store::AppState};
+use order_service::{handlers::auth::ProductionJwksClient, router, store::AppState};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::signal;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -18,6 +20,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    // Initialize JWKS client for JWT verification
+    let jwks_url = std::env::var("JWKS_URL")
+        .unwrap_or_else(|_| "http://localhost:8080/.well-known/jwks.json".into());
+    let jwks_client = Arc::new(ProductionJwksClient::new(&jwks_url).await?);
+    tracing::info!("order-service: JWKS client initialized with {}", jwks_url);
 
     let state = match std::env::var("DATABASE_URL") {
         Ok(url) => {
@@ -34,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "0.0.0.0:8084".into())
         .parse()?;
 
-    let app = router(state);
+    let app = router(state, jwks_client);
 
     tracing::info!("order-service starting on {}", bind_addr);
 

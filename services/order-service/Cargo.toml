@@ -30,6 +30,9 @@ tower.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 num-traits = "0.2"
+jsonwebtoken = "9"
+reqwest = { version = "0.12", features = ["json"] }
+axum-extra = { version = "0.12", features = ["cookie"] }
 
 [dev-dependencies]
 tower.workspace = true

@@ -227,6 +227,7 @@ pub struct OrderCreateRequest {
     pub offer_id: Uuid,
     pub hold_id: Uuid,
     pub itinerary_legs: Vec<ItineraryLegCreate>,
+    #[serde(default)]
     pub customer_id: Option<Uuid>,
     pub total_amount: f64,
     pub currency: String,
