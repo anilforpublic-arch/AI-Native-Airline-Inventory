@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -17,6 +17,11 @@ use crate::forecasts::{
     earliest_as_of, generate_baseline_forecasts, paginate_forecasts, paginate_od_forecasts,
     ForecastData, ForecastListQuery, ForecastPage, OdForecastData, OdForecastListQuery,
     OdForecastPage, OdPairData,
+};
+// Re-export recommendation types for use by handlers, api, and postgres
+pub use crate::recommendations::{
+    AIRecommendation, AIRecommendationPage, GuardrailCheck, RecommendationListQuery,
+    RecommendationRequest, RecommendationStatus,
 };
 
 pub const DEMO_FLIGHT_ID: Uuid = Uuid::from_u128(0x4000_8000_0000_0000_0000_0000_0000_0101);
@@ -50,6 +55,8 @@ pub enum StoreError {
     CabinNotFound { cabin: String, flight_id: Uuid },
     #[error("unknown hold {0}")]
     HoldNotFound(Uuid),
+    #[error("unknown recommendation {0}")]
+    RecommendationNotFound(Uuid),
     #[error(
         "insufficient availability in cabin {cabin}: requested {requested}, sellable {available}"
     )]
@@ -294,6 +301,30 @@ pub trait InventoryStore: Send + Sync {
         configs: Vec<GuardrailRecord>,
     ) -> Result<Vec<GuardrailRecord>, StoreError>;
 
+    // -- AI Recommendations (PRD §3.6, §5.2.14) ------------------------------
+
+    /// Submit a new AI recommendation and evaluate guardrails.
+    /// Returns the recommendation with status (auto_applied/pending/rejected).
+    async fn submit_recommendation(
+        &self,
+        req: RecommendationRequest,
+    ) -> Result<AIRecommendation, StoreError>;
+
+    /// List recommendations with optional status filter and pagination.
+    async fn list_recommendations(
+        &self,
+        query: &RecommendationListQuery,
+    ) -> Result<AIRecommendationPage, StoreError>;
+
+    /// Approve a pending recommendation (human override).
+    async fn approve_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError>;
+
+    /// Reject a pending recommendation.
+    async fn reject_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError>;
+
+    /// Rollback an applied recommendation (auto_applied or approved).
+    async fn rollback_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError>;
+
     // -- N2: flight management (PRD §4.6.9, FR-FLT-01..05) ----------------
 
     /// Filtered, cursor-paginated flight list (OpenAPI `GET /v1/flights`).
@@ -440,6 +471,8 @@ pub struct MemoryStore {
     od_pairs: Mutex<BTreeMap<Uuid, OdPairData>>,
     forecasts: Mutex<BTreeMap<Uuid, ForecastData>>,
     od_forecasts: Mutex<BTreeMap<Uuid, OdForecastData>>,
+    /// AI Recommendations. Lock order: after `forecasts` (last).
+    recommendations: Mutex<BTreeMap<Uuid, AIRecommendation>>,
 }
 
 /// Seed the two demo O&D pairs (direct DEN→LAX, LAX→DEN) the memory backend
@@ -482,6 +515,7 @@ impl MemoryStore {
             od_pairs: Mutex::new(BTreeMap::new()),
             forecasts: Mutex::new(BTreeMap::new()),
             od_forecasts: Mutex::new(BTreeMap::new()),
+            recommendations: Mutex::new(BTreeMap::new()),
         };
         store.seed().expect("seed demo flights");
         store
@@ -975,6 +1009,462 @@ impl InventoryStore for MemoryStore {
         Ok(guardrails.clone())
     }
 
+    // -- AI Recommendations implementation ------------------------------------
+
+    async fn submit_recommendation(
+        &self,
+        req: RecommendationRequest,
+    ) -> Result<AIRecommendation, StoreError> {
+        // Validate delta
+        if req.delta == 0 {
+            return Err(StoreError::Invalid("delta must be non-zero".to_string()));
+        }
+
+        // Lock order: flight_meta → world → recommendations (append last per lock order)
+        let _meta = self.flight_meta.lock().unwrap();
+        let mut world = self.world.lock().unwrap();
+        world.expire_due(Utc::now());
+
+        // Validate flight exists
+        let flight = world
+            .flight(&req.flight_id)
+            .ok_or(StoreError::FlightNotFound(req.flight_id))?;
+
+        // Validate cabin exists
+        let ledger = flight
+            .cabins
+            .get(&req.cabin)
+            .ok_or_else(|| StoreError::CabinNotFound {
+                cabin: req.cabin.clone(),
+                flight_id: req.flight_id,
+            })?;
+
+        // Validate record_id exists and is a bucket (not pool)
+        let record = ledger
+            .records()
+            .find(|r| r.id == req.record_id)
+            .ok_or_else(|| {
+                StoreError::Invalid(format!(
+                    "unknown record {} for flight {} cabin {}",
+                    req.record_id, req.flight_id, req.cabin
+                ))
+            })?;
+        if record.record_type != RecordType::Bucket {
+            return Err(StoreError::Invalid(
+                "target record must be a bucket, not pool".to_string(),
+            ));
+        }
+
+        // Get guardrails and evaluate
+        let guardrails = self.guardrails.lock().unwrap().clone();
+        let now = Utc::now();
+
+        // Find recent auto_applied for rate limit
+        let recent_auto_applied = self
+            .recommendations
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| {
+                r.status == RecommendationStatus::AutoApplied
+                    && r.scope
+                        .get("flight_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        == Some(req.flight_id)
+            })
+            .filter_map(|r| r.applied_at)
+            .max();
+
+        // Count trailing hour auto_applied for circuit breaker
+        let resolved = crate::recommendations::resolve_guardrail_config(
+            &guardrails,
+            req.flight_id,
+            &req.cabin,
+            req.record_id,
+        );
+        let trailing_hour_cutoff = now - Duration::hours(1);
+        let trailing_hour_auto_applied_count = self
+            .recommendations
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| {
+                r.status == RecommendationStatus::AutoApplied
+                    && r.applied_at.map_or(false, |at| at > trailing_hour_cutoff)
+            })
+            .filter(|r| {
+                // Scope matches the resolved config
+                match resolved.scope_type.as_str() {
+                    "network" => true,
+                    "flight" => {
+                        r.scope
+                            .get("flight_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                            == resolved.scope_ref
+                    }
+                    "cabin" => r.scope.get("cabin").and_then(|v| v.as_str()) == Some(&req.cabin),
+                    "bucket" => {
+                        r.scope
+                            .get("record_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                            == resolved.scope_ref
+                    }
+                    _ => false,
+                }
+            })
+            .count() as u32;
+
+        let eval = crate::recommendations::evaluate_all_controls(
+            &guardrails,
+            req.flight_id,
+            &req.cabin,
+            req.record_id,
+            req.delta,
+            recent_auto_applied,
+            trailing_hour_auto_applied_count,
+            now,
+            &world,
+        )?;
+
+        let scope = crate::recommendations::build_scope(req.flight_id, &req.cabin, req.record_id);
+        let proposed_change =
+            crate::recommendations::build_proposed_change(req.record_id, req.delta);
+        let before_state = crate::recommendations::build_before_state(
+            &eval.bucket_snapshot,
+            req.flight_id,
+            &req.cabin,
+        );
+
+        // Determine status based on Level 2 rules
+        let status = if eval.floor_failed {
+            RecommendationStatus::Rejected
+        } else if eval.any_other_failed {
+            RecommendationStatus::Pending
+        } else {
+            RecommendationStatus::AutoApplied
+        };
+
+        let mut after_state = serde_json::json!({});
+        let mut applied_at = None;
+
+        // Apply if auto_applied
+        if status == RecommendationStatus::AutoApplied {
+            let (new_bucket_cap, new_pool_cap) = crate::recommendations::apply_capacity_change(
+                &mut world,
+                req.flight_id,
+                &req.cabin,
+                req.record_id,
+                req.delta,
+            )?;
+
+            // Get updated committed for after_state
+            let flight = world.flight(&req.flight_id).unwrap();
+            let ledger = flight.cabins.get(&req.cabin).unwrap();
+            let bucket = ledger.records().find(|r| r.id == req.record_id).unwrap();
+            let pool = &ledger.pool;
+
+            let bucket_committed =
+                bucket.state.blocked + bucket.state.holds + bucket.state.confirmed;
+            let pool_committed = pool.state.blocked + pool.state.holds + pool.state.confirmed;
+
+            after_state = crate::recommendations::build_after_state(
+                new_bucket_cap,
+                new_pool_cap,
+                bucket_committed,
+                pool_committed,
+                &eval.bucket_snapshot,
+                req.flight_id,
+                &req.cabin,
+            );
+            applied_at = Some(now);
+        }
+
+        let recommendation = AIRecommendation {
+            id: Uuid::new_v4(),
+            scope,
+            proposed_change,
+            before_state,
+            after_state,
+            status,
+            guardrail_checks: eval.checks,
+            model_version: req.model_version,
+            created_at: now,
+            updated_at: now,
+            applied_at,
+            applied_by: None,
+        };
+
+        let id = recommendation.id;
+        self.recommendations
+            .lock()
+            .unwrap()
+            .insert(id, recommendation.clone());
+
+        Ok(recommendation)
+    }
+
+    async fn list_recommendations(
+        &self,
+        query: &RecommendationListQuery,
+    ) -> Result<AIRecommendationPage, StoreError> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 200);
+        let offset: i64 = match query.cursor.as_deref() {
+            Some(cursor) => cursor.parse().map_err(|_| {
+                StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset"))
+            })?,
+            None => 0,
+        };
+        if offset < 0 {
+            return Err(StoreError::Invalid(
+                "cursor must be a non-negative offset".to_string(),
+            ));
+        }
+
+        let mut items: Vec<AIRecommendation> = self
+            .recommendations
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| query.status.is_none_or(|s| s == r.status))
+            .cloned()
+            .collect();
+
+        // Sort: created_at DESC, id DESC (newest first)
+        items.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let offset = offset as usize;
+        let limit = limit as usize;
+        let window: Vec<AIRecommendation> = if offset >= items.len() {
+            Vec::new()
+        } else {
+            items.drain(offset..).take(limit + 1).collect()
+        };
+        items = window;
+        let has_more = items.len() > limit;
+        let next_cursor = if has_more {
+            Some((offset + limit).to_string())
+        } else {
+            None
+        };
+        items.truncate(limit);
+
+        Ok(AIRecommendationPage { items, next_cursor })
+    }
+
+    async fn approve_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut recommendations = self.recommendations.lock().unwrap();
+        let mut rec = recommendations
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::RecommendationNotFound(id))?;
+
+        if rec.status != RecommendationStatus::Pending {
+            return Err(StoreError::Conflict(
+                "only pending recommendations can be approved".to_string(),
+            ));
+        }
+
+        // Extract details from scope
+        let flight_id = rec
+            .scope
+            .get("flight_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid scope flight_id".to_string()))?;
+        let cabin = rec
+            .scope
+            .get("cabin")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StoreError::Invalid("invalid scope cabin".to_string()))?
+            .to_string();
+        let record_id = rec
+            .scope
+            .get("record_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid scope record_id".to_string()))?;
+        let delta = rec
+            .proposed_change
+            .get("delta")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| StoreError::Invalid("invalid proposed_change delta".to_string()))?
+            as i32;
+
+        // Lock order: flight_meta → world
+        let _meta = self.flight_meta.lock().unwrap();
+        let mut world = self.world.lock().unwrap();
+        world.expire_due(Utc::now());
+
+        // Re-check floor at apply time (only floor is non-overridable)
+        let bucket_snapshot =
+            crate::recommendations::find_bucket_and_pool(&world, flight_id, &cabin, record_id)?;
+        let new_bucket_capacity = (bucket_snapshot.bucket_capacity as i64 + delta as i64) as u32;
+        let new_pool_capacity = (bucket_snapshot.pool_capacity as i64 - delta as i64) as u32;
+
+        let floor_ok = crate::recommendations::check_floor_at_apply(
+            &world,
+            flight_id,
+            &cabin,
+            record_id,
+            new_bucket_capacity,
+            new_pool_capacity,
+        )?;
+
+        if !floor_ok {
+            return Err(StoreError::Conflict(
+                "floor invariant violated at apply time".to_string(),
+            ));
+        }
+
+        // Apply the change
+        let (applied_bucket_cap, applied_pool_cap) = crate::recommendations::apply_capacity_change(
+            &mut world, flight_id, &cabin, record_id, delta,
+        )?;
+
+        // Get updated committed for after_state
+        let flight = world.flight(&flight_id).unwrap();
+        let ledger = flight.cabins.get(&cabin).unwrap();
+        let bucket = ledger.records().find(|r| r.id == record_id).unwrap();
+        let pool = &ledger.pool;
+        let bucket_committed = bucket.state.blocked + bucket.state.holds + bucket.state.confirmed;
+        let pool_committed = pool.state.blocked + pool.state.holds + pool.state.confirmed;
+
+        let now = Utc::now();
+        rec.status = RecommendationStatus::Approved;
+        rec.applied_at = Some(now);
+        rec.updated_at = now;
+        rec.after_state = crate::recommendations::build_after_state(
+            applied_bucket_cap,
+            applied_pool_cap,
+            bucket_committed,
+            pool_committed,
+            &bucket_snapshot,
+            flight_id,
+            &cabin,
+        );
+
+        recommendations.insert(id, rec.clone());
+        Ok(rec)
+    }
+
+    async fn reject_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut recommendations = self.recommendations.lock().unwrap();
+        let mut rec = recommendations
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::RecommendationNotFound(id))?;
+
+        if rec.status != RecommendationStatus::Pending {
+            return Err(StoreError::Conflict(
+                "only pending recommendations can be rejected".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        rec.status = RecommendationStatus::Rejected;
+        rec.updated_at = now;
+
+        recommendations.insert(id, rec.clone());
+        Ok(rec)
+    }
+
+    async fn rollback_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut recommendations = self.recommendations.lock().unwrap();
+        let mut rec = recommendations
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::RecommendationNotFound(id))?;
+
+        if !matches!(
+            rec.status,
+            RecommendationStatus::AutoApplied | RecommendationStatus::Approved
+        ) {
+            return Err(StoreError::Conflict(
+                "only auto_applied or approved recommendations can be rolled back".to_string(),
+            ));
+        }
+
+        // Extract details from before_state
+        let flight_id = rec
+            .before_state
+            .get("flight_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state flight_id".to_string()))?;
+        let cabin = rec
+            .before_state
+            .get("cabin")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state cabin".to_string()))?
+            .to_string();
+        let record_id = rec
+            .before_state
+            .get("record_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state record_id".to_string()))?;
+        let before_bucket_capacity = rec
+            .before_state
+            .get("bucket_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                StoreError::Invalid("invalid before_state bucket_capacity".to_string())
+            })? as u32;
+        let before_pool_capacity = rec
+            .before_state
+            .get("pool_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state pool_capacity".to_string()))?
+            as u32;
+
+        // Lock order: flight_meta → world
+        let _meta = self.flight_meta.lock().unwrap();
+        let mut world = self.world.lock().unwrap();
+        world.expire_due(Utc::now());
+
+        // Check floor at current committed seats for the before_state capacities
+        let floor_ok = crate::recommendations::check_floor_at_apply(
+            &world,
+            flight_id,
+            &cabin,
+            record_id,
+            before_bucket_capacity,
+            before_pool_capacity,
+        )?;
+
+        if !floor_ok {
+            return Err(StoreError::Conflict(
+                "floor invariant would be violated on rollback".to_string(),
+            ));
+        }
+
+        // Rollback the change
+        crate::recommendations::rollback_capacity_change(
+            &mut world,
+            flight_id,
+            &cabin,
+            record_id,
+            before_bucket_capacity,
+            before_pool_capacity,
+        )?;
+
+        let now = Utc::now();
+        rec.status = RecommendationStatus::RolledBack;
+        rec.updated_at = now;
+        // after_state becomes the restored snapshot (same as before_state for capacity)
+        rec.after_state = rec.before_state.clone();
+
+        recommendations.insert(id, rec.clone());
+        Ok(rec)
+    }
+
     async fn list_flights(&self, query: &FlightListQuery) -> Result<FlightPage, StoreError> {
         let meta = self.flight_meta.lock().unwrap();
         let mut items: Vec<FlightData> = meta
@@ -1197,6 +1687,7 @@ impl InventoryStore for MemoryStore {
 
     async fn reset(&self) -> Result<(), StoreError> {
         *self.guardrails.lock().unwrap() = default_guardrails();
+        *self.recommendations.lock().unwrap() = BTreeMap::new();
         self.seed()
     }
 }
