@@ -76,9 +76,7 @@ fn parse_domain(value: &str) -> Result<RuleDomain, StoreError> {
     match value {
         "inventory" => Ok(RuleDomain::Inventory),
         "pricing" => Ok(RuleDomain::Pricing),
-        other => Err(StoreError::Internal(format!(
-            "unknown domain '{other}'"
-        ))),
+        other => Err(StoreError::Internal(format!("unknown domain '{other}'"))),
     }
 }
 
@@ -89,9 +87,7 @@ fn parse_scope(value: &str) -> Result<RuleScope, StoreError> {
         "network" => Ok(RuleScope::Network),
         "od_pair" => Ok(RuleScope::OdPair),
         "customer_segment" => Ok(RuleScope::CustomerSegment),
-        other => Err(StoreError::Internal(format!(
-            "unknown scope '{other}'"
-        ))),
+        other => Err(StoreError::Internal(format!("unknown scope '{other}'"))),
     }
 }
 
@@ -129,10 +125,7 @@ impl PostgresStore {
             created_by: row.created_by,
         };
         let created_by = rule.created_by;
-        Ok(RuleRecord {
-            rule,
-            created_by,
-        })
+        Ok(RuleRecord { rule, created_by })
     }
 }
 
@@ -147,8 +140,8 @@ impl RuleStore for PostgresStore {
 
         // TODO(N5): nested-vs-flat schema shape mismatch (see module docs).
         let validator = get_validator();
-        let rule_json = serde_json::to_value(&req)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let rule_json =
+            serde_json::to_value(&req).map_err(|e| StoreError::Internal(e.to_string()))?;
         validator.validate(&req.domain, &rule_json)?;
 
         let mut rule = Rule::new(
@@ -186,10 +179,7 @@ impl RuleStore for PostgresStore {
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-        Ok(RuleRecord {
-            rule,
-            created_by,
-        })
+        Ok(RuleRecord { rule, created_by })
     }
 
     async fn get_rule(&self, id: Uuid) -> Result<Option<RuleRecord>, StoreError> {
@@ -271,7 +261,10 @@ impl RuleStore for PostgresStore {
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-        let record = row.map(Self::rule_from_row).transpose()?.ok_or(StoreError::RuleNotFound(id))?;
+        let record = row
+            .map(Self::rule_from_row)
+            .transpose()?
+            .ok_or(StoreError::RuleNotFound(id))?;
         let mut rule = record.rule;
 
         if rule.version != req.version {

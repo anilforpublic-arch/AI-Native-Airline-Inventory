@@ -39,7 +39,11 @@ impl Rule {
     ) -> Self {
         // Validate all actions match the rule domain
         for action in &actions {
-            assert_eq!(action.domain(), domain, "Action domain must match rule domain");
+            assert_eq!(
+                action.domain(),
+                domain,
+                "Action domain must match rule domain"
+            );
         }
 
         Self {
@@ -100,22 +104,29 @@ impl RulePriority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Condition, ConditionField, ConditionOperator, ConditionValue, Action, InventoryAction};
+    use crate::{
+        Action, Condition, ConditionField, ConditionOperator, ConditionValue, InventoryAction,
+    };
     use std::collections::BTreeMap;
 
     #[test]
     fn rule_creation_validates_domain() {
         let mut attrs = BTreeMap::new();
         attrs.insert("refundable".to_string(), "true".to_string());
-        
+
         let conditions = vec![Condition::new(
-            ConditionField::Cabin { value: "Y".to_string() },
+            ConditionField::Cabin {
+                value: "Y".to_string(),
+            },
             ConditionOperator::Eq,
             ConditionValue::String("Y".to_string()),
         )];
-        
-        let actions = vec![Action::OpenAllocation(InventoryAction::open("Y".to_string(), Some(attrs)))];
-        
+
+        let actions = vec![Action::OpenAllocation(InventoryAction::open(
+            "Y".to_string(),
+            Some(attrs),
+        ))];
+
         let rule = Rule::new(
             RuleDomain::Inventory,
             "Test Rule".to_string(),
@@ -127,7 +138,7 @@ mod tests {
             None,
             None,
         );
-        
+
         assert_eq!(rule.domain, RuleDomain::Inventory);
     }
 }

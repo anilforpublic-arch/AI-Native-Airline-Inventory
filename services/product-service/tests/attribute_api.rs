@@ -115,7 +115,10 @@ async fn override_crud_and_conflicts() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_eq!(body_json(response).await["code"], "attribute_override_exists");
+    assert_eq!(
+        body_json(response).await["code"],
+        "attribute_override_exists"
+    );
 
     // Route-scope create with a typed boolean value.
     create_override(
@@ -341,7 +344,7 @@ async fn resolve_merges_network_route_flight() {
     assert_eq!(resolved["attributes"]["refundable"], json!(false)); // flight > network
     assert_eq!(resolved["attributes"]["changeable"], json!(true)); // network passthrough
     assert_eq!(resolved["attributes"]["boarding"], json!("priority")); // flight-only
-    // Provenance for the FR-PRT-13 inheritance display.
+                                                                       // Provenance for the FR-PRT-13 inheritance display.
     let provenance: Vec<(String, String)> = resolved["provenance"]
         .as_array()
         .unwrap()
@@ -361,7 +364,9 @@ async fn resolve_merges_network_route_flight() {
     // Route-only context: flight-scope rows do not participate.
     let response = router
         .clone()
-        .oneshot(get(&format!("/v1/attribute-overrides/resolve?route_id={route}")))
+        .oneshot(get(&format!(
+            "/v1/attribute-overrides/resolve?route_id={route}"
+        )))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -525,7 +530,10 @@ async fn compatibility_check_enforces_the_matrix() {
     assert_eq!(response.status(), StatusCode::OK);
     let verdict = body_json(response).await;
     assert_eq!(verdict["allowed"], false);
-    assert!(verdict["reason"].as_str().unwrap().contains("not permitted"));
+    assert!(verdict["reason"]
+        .as_str()
+        .unwrap()
+        .contains("not permitted"));
 
     // A fare with no matching rule is unconstrained (open world).
     let response = router
@@ -652,7 +660,9 @@ async fn compatibility_check_enforces_the_matrix() {
     // List filtered by product.
     let response = router
         .clone()
-        .oneshot(get(&format!("/v1/attribute-compatibility?product_id={fare}")))
+        .oneshot(get(&format!(
+            "/v1/attribute-compatibility?product_id={fare}"
+        )))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -662,13 +672,17 @@ async fn compatibility_check_enforces_the_matrix() {
     // Delete the string rule; the fare_type rule remains.
     let response = router
         .clone()
-        .oneshot(delete(&format!("/v1/attribute-compatibility/{string_rule_id}")))
+        .oneshot(delete(&format!(
+            "/v1/attribute-compatibility/{string_rule_id}"
+        )))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let response = router
         .clone()
-        .oneshot(delete(&format!("/v1/attribute-compatibility/{string_rule_id}")))
+        .oneshot(delete(&format!(
+            "/v1/attribute-compatibility/{string_rule_id}"
+        )))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);

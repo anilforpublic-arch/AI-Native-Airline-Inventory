@@ -40,10 +40,7 @@ fn sample_flight() -> (Uuid, FlightInventory) {
         );
         m.insert(
             "C".to_string(),
-            vec![(
-                AttributeCombination::new(&[("refundable", json!(true))]),
-                4,
-            )],
+            vec![(AttributeCombination::new(&[("refundable", json!(true))]), 4)],
         );
         m
     };
@@ -160,7 +157,10 @@ fn flex_demand_skips_less_specific_bucket_and_draws_flex_then_pool() {
         .pool
         .clone();
     assert_eq!(flex.state.confirmed, 40);
-    assert_eq!(refundable.state.confirmed, 0, "less-specific bucket must not serve a more specific demand");
+    assert_eq!(
+        refundable.state.confirmed, 0,
+        "less-specific bucket must not serve a more specific demand"
+    );
     assert_eq!(pool.state.confirmed, 5);
     world.check_invariants().unwrap();
 }
@@ -180,7 +180,10 @@ fn refundable_demand_drains_most_specific_covering_bucket_first() {
     let refundable = record_with(&world, fid, "Y", |r| {
         r.record_type == RecordType::Bucket && r.combination.as_ref().unwrap().specificity() == 1
     });
-    assert_eq!(flex.state.confirmed, 30, "most-specific covering bucket drains first");
+    assert_eq!(
+        flex.state.confirmed, 30,
+        "most-specific covering bucket drains first"
+    );
     assert_eq!(refundable.state.confirmed, 0);
 
     // 15 more: 10 remaining in the flex bucket, then 5 from the refundable bucket.
@@ -215,7 +218,10 @@ fn string_typed_value_does_not_match_boolean_value() {
         .unwrap()
         .pool
         .clone();
-    assert_eq!(pool.state.confirmed, 6, "no bucket covers a string-typed demand; pool serves it");
+    assert_eq!(
+        pool.state.confirmed, 6,
+        "no bucket covers a string-typed demand; pool serves it"
+    );
     let flex = record_with(&world, fid, "Y", |r| {
         r.record_type == RecordType::Bucket && r.combination.as_ref().unwrap().specificity() == 2
     });
@@ -271,7 +277,10 @@ fn unrestricted_demand_drains_buckets_in_specificity_order_then_pool() {
         .clone();
     assert_eq!(flex.state.confirmed, 40);
     assert_eq!(refundable.state.confirmed, 1);
-    assert_eq!(pool.state.confirmed, 0, "pool is the last resort, not the first");
+    assert_eq!(
+        pool.state.confirmed, 0,
+        "pool is the last resort, not the first"
+    );
 
     // Drain the rest: 19 remaining refundable bucket + 40 pool = 59.
     world

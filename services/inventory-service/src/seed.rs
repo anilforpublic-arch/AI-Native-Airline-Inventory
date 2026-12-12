@@ -31,7 +31,10 @@ pub const SEED_NAMESPACE: Uuid = Uuid::from_u128(0x53454544_0000_5000_8000_00000
 
 /// Stable flight id per the fixture's `id_scheme`: `FLT-{flight_number}-{yyyymmdd}`.
 pub fn flight_seed_id(flight_number: &str, date: NaiveDate) -> Uuid {
-    Uuid::new_v5(&SEED_NAMESPACE, flight_seed_name(flight_number, date).as_bytes())
+    Uuid::new_v5(
+        &SEED_NAMESPACE,
+        flight_seed_name(flight_number, date).as_bytes(),
+    )
 }
 
 fn flight_seed_name(flight_number: &str, date: NaiveDate) -> String {
@@ -258,10 +261,16 @@ fn expand(fixture: &Fixture) -> Result<NetworkSeed, StoreError> {
     let anchor = NaiveDate::parse_from_str(&fixture.expansion.anchor_date, "%Y-%m-%d")
         .map_err(|e| StoreError::Internal(format!("bad anchor_date: {e}")))?;
 
-    let fleet_by_type: std::collections::HashMap<&str, &Fleet> =
-        fixture.fleet.iter().map(|f| (f.aircraft_type.as_str(), f)).collect();
-    let route_by_id: std::collections::HashMap<&str, &Route> =
-        fixture.routes.iter().map(|r| (r.route_id.as_str(), r)).collect();
+    let fleet_by_type: std::collections::HashMap<&str, &Fleet> = fixture
+        .fleet
+        .iter()
+        .map(|f| (f.aircraft_type.as_str(), f))
+        .collect();
+    let route_by_id: std::collections::HashMap<&str, &Route> = fixture
+        .routes
+        .iter()
+        .map(|r| (r.route_id.as_str(), r))
+        .collect();
 
     let mut out = NetworkSeed::default();
 
@@ -291,17 +300,18 @@ fn expand(fixture: &Fixture) -> Result<NetworkSeed, StoreError> {
                 let departure = NaiveTime::parse_from_str(departure_str, "%H:%M").map_err(|e| {
                     StoreError::Internal(format!("bad departure time '{departure_str}': {e}"))
                 })?;
-                let departure_secs =
-                    (departure.hour() as i64 * 3600 + departure.minute() as i64 * 60
-                        + departure.second() as i64)
-                        % 86_400;
+                let departure_secs = (departure.hour() as i64 * 3600
+                    + departure.minute() as i64 * 60
+                    + departure.second() as i64)
+                    % 86_400;
                 let arrival_secs = (departure_secs + route.duration_minutes * 60) % 86_400;
-                let arrival = NaiveTime::from_num_seconds_from_midnight_opt(
-                    arrival_secs as u32, 0,
-                )
-                .ok_or_else(|| {
-                    StoreError::Internal(format!("computed bad arrival time on {}", route.route_id))
-                })?;
+                let arrival = NaiveTime::from_num_seconds_from_midnight_opt(arrival_secs as u32, 0)
+                    .ok_or_else(|| {
+                        StoreError::Internal(format!(
+                            "computed bad arrival time on {}",
+                            route.route_id
+                        ))
+                    })?;
 
                 let flight_id = flight_seed_id(&flight_number, date);
 
@@ -373,7 +383,12 @@ fn expand(fixture: &Fixture) -> Result<NetworkSeed, StoreError> {
     }
 
     // O&D pairs (direct + connecting via hub)
-    for pair in fixture.od_pairs.direct.iter().chain(fixture.od_pairs.connecting_via_hub.iter()) {
+    for pair in fixture
+        .od_pairs
+        .direct
+        .iter()
+        .chain(fixture.od_pairs.connecting_via_hub.iter())
+    {
         out.od_pairs.push(OdPairRow {
             id: Uuid::new_v5(&SEED_NAMESPACE, format!("ODP-{}", pair.pair_id).as_bytes()),
             origin: pair.origin.clone(),
@@ -384,21 +399,25 @@ fn expand(fixture: &Fixture) -> Result<NetworkSeed, StoreError> {
 
     // O&D allocations: one row per (pair, scheduled flight on route, cabin)
     let anchor_dt = Utc
-        .from_utc_datetime(&anchor.and_hms_opt(0, 0, 0).ok_or_else(|| {
-            StoreError::Internal("bad anchor midnight".to_string())
-        })?)
+        .from_utc_datetime(
+            &anchor
+                .and_hms_opt(0, 0, 0)
+                .ok_or_else(|| StoreError::Internal("bad anchor midnight".to_string()))?,
+        )
         .to_rfc3339();
     for allocation in &fixture.initial_od_allocations {
         let od_pair_id = Uuid::new_v5(
             &SEED_NAMESPACE,
             format!("ODP-{}", allocation.od_pair_id).as_bytes(),
         );
-        let route = route_by_id.get(allocation.route_id.as_str()).ok_or_else(|| {
-            StoreError::Internal(format!(
-                "allocation references unknown route {}",
-                allocation.route_id
-            ))
-        })?;
+        let route = route_by_id
+            .get(allocation.route_id.as_str())
+            .ok_or_else(|| {
+                StoreError::Internal(format!(
+                    "allocation references unknown route {}",
+                    allocation.route_id
+                ))
+            })?;
         for day in 0..fixture.expansion.days {
             let date = anchor + chrono::Duration::days(day);
             for flight_number in &route.flight_numbers {
@@ -531,24 +550,21 @@ pub async fn load_fixture_network(pool: &PgPool) -> Result<(), StoreError> {
         code: String,
         capacity_cap: i32,
     }
-    let ancillary_products: Vec<AncillaryProductSeed> =
-        sqlx::query_as::<_, AncillaryProductRow>(
-            "SELECT id, code, capacity_cap FROM products
+    let ancillary_products: Vec<AncillaryProductSeed> = sqlx::query_as::<_, AncillaryProductRow>(
+        "SELECT id, code, capacity_cap FROM products
              WHERE category = 'ancillary' AND capacity_cap IS NOT NULL AND lifecycle = 'active'
              ORDER BY id",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(|e| {
-            StoreError::Internal(format!("seed ancillary product query failed: {e}"))
-        })?
-        .into_iter()
-        .map(|row| AncillaryProductSeed {
-            id: row.id,
-            code: row.code,
-            capacity_cap: row.capacity_cap,
-        })
-        .collect();
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| StoreError::Internal(format!("seed ancillary product query failed: {e}")))?
+    .into_iter()
+    .map(|row| AncillaryProductSeed {
+        id: row.id,
+        code: row.code,
+        capacity_cap: row.capacity_cap,
+    })
+    .collect();
     let ancillary_caps: Vec<serde_json::Value> =
         expand_ancillary_caps(&seed.flights, &ancillary_products)
             .iter()
@@ -587,7 +603,10 @@ pub async fn load_fixture_network(pool: &PgPool) -> Result<(), StoreError> {
         .map(|r| {
             let mut row = serde_json::Map::new();
             row.insert("id".into(), serde_json::json!(r.id.to_string()));
-            row.insert("flight_id".into(), serde_json::json!(r.flight_id.to_string()));
+            row.insert(
+                "flight_id".into(),
+                serde_json::json!(r.flight_id.to_string()),
+            );
             row.insert("cabin".into(), serde_json::json!(r.cabin));
             row.insert("record_type".into(), serde_json::json!(r.record_type));
             if let Some(combination) = &r.attribute_combination {
@@ -647,12 +666,12 @@ pub async fn load_fixture_network(pool: &PgPool) -> Result<(), StoreError> {
         .map_err(|e| StoreError::Internal(format!("seed tx begin failed: {e}")))?;
 
     for table in ["inventory_records", "od_pairs", "od_allocations"] {
-        sqlx::query(&format!("ALTER TABLE {table} DISABLE TRIGGER audit_{table}"))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                StoreError::Internal(format!("suspend audit trigger on {table}: {e}"))
-            })?;
+        sqlx::query(&format!(
+            "ALTER TABLE {table} DISABLE TRIGGER audit_{table}"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(format!("suspend audit trigger on {table}: {e}")))?;
     }
 
     insert_chunked(&mut tx, FLIGHTS_SQL, &flights, "flight").await?;
@@ -729,16 +748,19 @@ mod tests {
 
         // Exactly one pool per flight × cabin (BR-03)
         for ((flight_id, cabin), (_total, pools)) in &sums {
-            assert_eq!(*pools, 1, "flight {flight_id} cabin {cabin}: expected 1 pool");
+            assert_eq!(
+                *pools, 1,
+                "flight {flight_id} cabin {cabin}: expected 1 pool"
+            );
         }
 
         // BR-01: per flight, every cabin's Σ buckets + pool equals the
         // flight's declared cabin total.
         for flight in &seed.flights {
             for (cabin, cabin_total) in &flight.cabins {
-                let (sum, _pools) = *sums
-                    .get(&(flight.id, cabin.clone()))
-                    .unwrap_or_else(|| panic!("flight {} cabin {cabin}: no records", flight.flight_number));
+                let (sum, _pools) = *sums.get(&(flight.id, cabin.clone())).unwrap_or_else(|| {
+                    panic!("flight {} cabin {cabin}: no records", flight.flight_number)
+                });
                 assert_eq!(
                     sum, *cabin_total,
                     "flight {} cabin {cabin}: Σ buckets + pool != cabin_total",
@@ -816,7 +838,10 @@ mod tests {
         let anchor = seed.flights[0].id;
         let anchor_caps: Vec<&AncillaryCapRow> =
             caps.iter().filter(|c| c.flight_id == anchor).collect();
-        assert_eq!(anchor_caps.len(), seed.flights[0].cabins.len() * products.len());
+        assert_eq!(
+            anchor_caps.len(),
+            seed.flights[0].cabins.len() * products.len()
+        );
         for cabin in seed.flights[0].cabins.keys() {
             assert!(anchor_caps.iter().any(|c| c.cabin == *cabin));
         }

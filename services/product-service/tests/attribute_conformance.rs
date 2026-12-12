@@ -203,7 +203,9 @@ async fn conformance(store: Arc<dyn ProductStore>) {
         .await
         .expect("list by route");
     assert!(rows.iter().any(|r| r.id == route_row.id));
-    assert!(rows.iter().all(|r| r.route_id.as_deref() == Some(route.as_str())));
+    assert!(rows
+        .iter()
+        .all(|r| r.route_id.as_deref() == Some(route.as_str())));
 
     // Resolve with route context: route beats network, provenance names the
     // winning scope (FR-PRT-13 inheritance display).
@@ -269,7 +271,10 @@ async fn conformance(store: Arc<dyn ProductStore>) {
         )
         .await
         .expect_err("stale version");
-    assert!(matches!(err, StoreError::VersionConflict { .. }), "got {err:?}");
+    assert!(
+        matches!(err, StoreError::VersionConflict { .. }),
+        "got {err:?}"
+    );
 
     // Delete + not-found, then resolve reflects the deletion.
     store
@@ -448,7 +453,10 @@ async fn conformance(store: Arc<dyn ProductStore>) {
         )
         .await
         .expect_err("stale rule version");
-    assert!(matches!(err, StoreError::VersionConflict { .. }), "got {err:?}");
+    assert!(
+        matches!(err, StoreError::VersionConflict { .. }),
+        "got {err:?}"
+    );
 
     // Widening to services lifts the lounge denial.
     let verdict = store
@@ -513,7 +521,10 @@ async fn conformance(store: Arc<dyn ProductStore>) {
     assert!(rows.iter().any(|r| r.id == rule.id));
 
     // Deleting the last rule lifts the constraint (open world again).
-    store.delete_attribute_compatibility(rule.id).await.expect("delete rule");
+    store
+        .delete_attribute_compatibility(rule.id)
+        .await
+        .expect("delete rule");
     let verdict = store
         .check_compatibility(CompatibilityCheckRequest {
             product_id: fare.product.id,

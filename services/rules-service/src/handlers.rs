@@ -5,8 +5,8 @@ use axum::Json;
 use uuid::Uuid;
 
 use crate::api::{
-    ErrorBody, RuleCreateRequest, RuleListQuery, RulePreviewRequest, RulePreviewResponse,
-    RuleResponse, RulePage, RuleUpdateRequest, RuleValidateRequest, RuleValidateResponse,
+    ErrorBody, RuleCreateRequest, RuleListQuery, RulePage, RulePreviewRequest, RulePreviewResponse,
+    RuleResponse, RuleUpdateRequest, RuleValidateRequest, RuleValidateResponse,
 };
 use crate::store::{AppState, StoreError};
 
@@ -24,10 +24,20 @@ fn error_response(status: StatusCode, code: &str, message: impl std::fmt::Displa
 fn map_store_error(err: StoreError) -> Response {
     match err {
         StoreError::RuleNotFound(_) => error_response(StatusCode::NOT_FOUND, "rule_not_found", err),
-        StoreError::VersionConflict { .. } => error_response(StatusCode::CONFLICT, "version_conflict", err),
-        StoreError::SchemaValidation(_) => error_response(StatusCode::UNPROCESSABLE_ENTITY, "schema_validation_failed", err),
-        StoreError::PreviewError(_) => error_response(StatusCode::BAD_REQUEST, "preview_error", err),
-        StoreError::Internal(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", err),
+        StoreError::VersionConflict { .. } => {
+            error_response(StatusCode::CONFLICT, "version_conflict", err)
+        }
+        StoreError::SchemaValidation(_) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "schema_validation_failed",
+            err,
+        ),
+        StoreError::PreviewError(_) => {
+            error_response(StatusCode::BAD_REQUEST, "preview_error", err)
+        }
+        StoreError::Internal(_) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", err)
+        }
     }
 }
 
@@ -36,19 +46,12 @@ pub async fn create_rule(
     Json(req): Json<RuleCreateRequest>,
 ) -> Response {
     match state.store.create_rule(req, None).await {
-        Ok(record) => (
-            StatusCode::CREATED,
-            Json(RuleResponse::from_rule(&record)),
-        )
-            .into_response(),
+        Ok(record) => (StatusCode::CREATED, Json(RuleResponse::from_rule(&record))).into_response(),
         Err(err) => map_store_error(err),
     }
 }
 
-pub async fn get_rule(
-    State(state): State<AppState>,
-    Path(rule_id): Path<Uuid>,
-) -> Response {
+pub async fn get_rule(State(state): State<AppState>, Path(rule_id): Path<Uuid>) -> Response {
     match state.store.get_rule(rule_id).await {
         Ok(Some(record)) => Json(RuleResponse::from_rule(&record)).into_response(),
         Ok(None) => error_response(
@@ -85,10 +88,7 @@ pub async fn update_rule(
     }
 }
 
-pub async fn delete_rule(
-    State(state): State<AppState>,
-    Path(rule_id): Path<Uuid>,
-) -> Response {
+pub async fn delete_rule(State(state): State<AppState>, Path(rule_id): Path<Uuid>) -> Response {
     match state.store.delete_rule(rule_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => map_store_error(err),

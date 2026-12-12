@@ -177,7 +177,11 @@ async fn create_flight_validation_errors() {
     // Empty total_seats -> 400.
     let mut bad = valid_create("AX904");
     bad["total_seats"] = json!({});
-    let response = router.clone().oneshot(post_json("/v1/flights", bad)).await.unwrap();
+    let response = router
+        .clone()
+        .oneshot(post_json("/v1/flights", bad))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -189,7 +193,9 @@ async fn list_flights_filters_and_pagination() {
     // Date window containing the new flight also contains the demo seeds.
     let response = router
         .clone()
-        .oneshot(get("/v1/flights?date_from=2027-01-01&date_to=2027-12-31&limit=100"))
+        .oneshot(get(
+            "/v1/flights?date_from=2027-01-01&date_to=2027-12-31&limit=100",
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -229,12 +235,17 @@ async fn list_flights_filters_and_pagination() {
 
     // Cursor pagination: limit=1 yields next_cursor, and following it moves
     // forward to a different flight.
-    let response = router.clone().oneshot(get("/v1/flights?limit=1")).await.unwrap();
+    let response = router
+        .clone()
+        .oneshot(get("/v1/flights?limit=1"))
+        .await
+        .unwrap();
     let body = body_json(response).await;
     assert_eq!(body["items"].as_array().unwrap().len(), 1);
     let first_id = body["items"][0]["id"].clone();
     let cursor = body["next_cursor"].as_str().unwrap().to_string();
-    let response = router.clone()
+    let response = router
+        .clone()
         .oneshot(get(&format!("/v1/flights?limit=1&cursor={cursor}")))
         .await
         .unwrap();
@@ -243,7 +254,11 @@ async fn list_flights_filters_and_pagination() {
     assert_ne!(body["items"][0]["id"], first_id);
 
     // Garbage cursor -> 400.
-    let response = router.clone().oneshot(get("/v1/flights?cursor=abc")).await.unwrap();
+    let response = router
+        .clone()
+        .oneshot(get("/v1/flights?cursor=abc"))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 

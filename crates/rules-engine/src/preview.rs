@@ -62,10 +62,27 @@ pub struct ImpactEstimate {
 
 /// Trait for fetching data needed for preview
 pub trait PreviewDataProvider: Send + Sync {
-    fn get_flights_for_scope(&self, scope: &RuleScope, scope_value: Option<&str>) -> Vec<FlightSummary>;
-    fn get_od_pairs_for_scope(&self, scope: &RuleScope, scope_value: Option<&str>) -> Vec<OdPairSummary>;
-    fn get_inventory_records(&self, flight_id: &FlightId, cabin: &str) -> Vec<InventoryRecordSummary>;
-    fn get_od_allocations(&self, od_pair_id: &Uuid, leg_id: &FlightId, cabin: &str) -> Option<OdAllocationSummary>;
+    fn get_flights_for_scope(
+        &self,
+        scope: &RuleScope,
+        scope_value: Option<&str>,
+    ) -> Vec<FlightSummary>;
+    fn get_od_pairs_for_scope(
+        &self,
+        scope: &RuleScope,
+        scope_value: Option<&str>,
+    ) -> Vec<OdPairSummary>;
+    fn get_inventory_records(
+        &self,
+        flight_id: &FlightId,
+        cabin: &str,
+    ) -> Vec<InventoryRecordSummary>;
+    fn get_od_allocations(
+        &self,
+        od_pair_id: &Uuid,
+        leg_id: &FlightId,
+        cabin: &str,
+    ) -> Option<OdAllocationSummary>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,11 +147,12 @@ impl<P: PreviewDataProvider> PreviewEngine<P> {
             }
         }
 
-        let total_seats: i32 = affected_flights.iter()
+        let total_seats: i32 = affected_flights
+            .iter()
             .flat_map(|f| &f.cabins_affected)
             .map(|c| c.new_allocation as i32 - c.current_allocation as i32)
             .sum();
-        
+
         let flights_count = affected_flights.len();
         let od_pairs_count = affected_od_pairs.len();
 
@@ -163,7 +181,9 @@ impl<P: PreviewDataProvider> PreviewEngine<P> {
         // Check each cabin that the rule might affect
         let cabins = ["Y", "W", "C", "F"]; // Standard cabins
         for cabin in cabins {
-            let records = self.data_provider.get_inventory_records(&flight.flight_id, cabin);
+            let records = self
+                .data_provider
+                .get_inventory_records(&flight.flight_id, cabin);
             if records.is_empty() {
                 continue;
             }
@@ -233,17 +253,18 @@ impl<P: PreviewDataProvider> PreviewEngine<P> {
 
         for record in records {
             current_total += record.available_seats;
-            
+
             // Check if this record matches the rule's target attribute combination
             let matches = self.record_matches_rule(record, rule, cabin);
-            
+
             if matches {
                 // Apply the rule's action to estimate new allocation
                 for action in &rule.actions {
                     if let Some(new_cap) = self.apply_action_to_record(action, record) {
                         new_total += new_cap;
                         if let Some(ref attrs) = record.attribute_combination {
-                            let combo_str = attrs.iter()
+                            let combo_str = attrs
+                                .iter()
                                 .map(|(k, v)| format!("{}={}", k, v))
                                 .collect::<Vec<_>>()
                                 .join(", ");
@@ -265,15 +286,20 @@ impl<P: PreviewDataProvider> PreviewEngine<P> {
         }
     }
 
-    fn record_matches_rule(&self, record: &InventoryRecordSummary, rule: &Rule, cabin: &str) -> bool {
+    fn record_matches_rule(
+        &self,
+        record: &InventoryRecordSummary,
+        rule: &Rule,
+        cabin: &str,
+    ) -> bool {
         for condition in &rule.conditions {
             match &condition.field {
                 crate::ConditionField::Cabin { value } if value == cabin => continue,
                 crate::ConditionField::AttributeCombination { attributes } => {
                     if let Some(ref record_attrs) = record.attribute_combination {
-                        let matches = attributes.iter().all(|(k, v)| {
-                            record_attrs.get(k).map(|rv| rv == v).unwrap_or(false)
-                        });
+                        let matches = attributes
+                            .iter()
+                            .all(|(k, v)| record_attrs.get(k).map(|rv| rv == v).unwrap_or(false));
                         if !matches {
                             return false;
                         }
@@ -288,7 +314,11 @@ impl<P: PreviewDataProvider> PreviewEngine<P> {
         true
     }
 
-    fn apply_action_to_record(&self, action: &Action, record: &InventoryRecordSummary) -> Option<u32> {
+    fn apply_action_to_record(
+        &self,
+        action: &Action,
+        record: &InventoryRecordSummary,
+    ) -> Option<u32> {
         match action {
             Action::OpenAllocation(_) => Some(record.total_capacity),
             Action::CloseAllocation(_) => Some(0),
@@ -321,7 +351,10 @@ const CABINS: [&str; 4] = ["Y", "W", "C", "F"];
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Action, Condition, ConditionField, ConditionOperator, ConditionValue, InventoryAction, Rule, RuleDomain, RuleScope};
+    use crate::{
+        Action, Condition, ConditionField, ConditionOperator, ConditionValue, InventoryAction,
+        Rule, RuleDomain, RuleScope,
+    };
     use chrono::Utc;
     use std::collections::BTreeMap;
     use uuid::Uuid;
@@ -329,7 +362,11 @@ mod tests {
     struct MockProvider;
 
     impl PreviewDataProvider for MockProvider {
-        fn get_flights_for_scope(&self, _scope: &RuleScope, _scope_value: Option<&str>) -> Vec<FlightSummary> {
+        fn get_flights_for_scope(
+            &self,
+            _scope: &RuleScope,
+            _scope_value: Option<&str>,
+        ) -> Vec<FlightSummary> {
             vec![FlightSummary {
                 flight_id: Uuid::new_v4(),
                 flight_number: "AX100".to_string(),
@@ -339,11 +376,19 @@ mod tests {
             }]
         }
 
-        fn get_od_pairs_for_scope(&self, _scope: &RuleScope, _scope_value: Option<&str>) -> Vec<OdPairSummary> {
+        fn get_od_pairs_for_scope(
+            &self,
+            _scope: &RuleScope,
+            _scope_value: Option<&str>,
+        ) -> Vec<OdPairSummary> {
             vec![]
         }
 
-        fn get_inventory_records(&self, _flight_id: &FlightId, cabin: &str) -> Vec<InventoryRecordSummary> {
+        fn get_inventory_records(
+            &self,
+            _flight_id: &FlightId,
+            cabin: &str,
+        ) -> Vec<InventoryRecordSummary> {
             if cabin == "Y" {
                 vec![
                     InventoryRecordSummary {
@@ -371,7 +416,12 @@ mod tests {
             }
         }
 
-        fn get_od_allocations(&self, _od_pair_id: &Uuid, _leg_id: &FlightId, _cabin: &str) -> Option<OdAllocationSummary> {
+        fn get_od_allocations(
+            &self,
+            _od_pair_id: &Uuid,
+            _leg_id: &FlightId,
+            _cabin: &str,
+        ) -> Option<OdAllocationSummary> {
             None
         }
     }
@@ -390,11 +440,16 @@ mod tests {
             "Open Flex".to_string(),
             100,
             vec![Condition::new(
-                ConditionField::Cabin { value: "Y".to_string() },
+                ConditionField::Cabin {
+                    value: "Y".to_string(),
+                },
                 ConditionOperator::Eq,
                 ConditionValue::String("Y".to_string()),
             )],
-            vec![Action::OpenAllocation(InventoryAction::open("Y".to_string(), Some(attrs)))],
+            vec![Action::OpenAllocation(InventoryAction::open(
+                "Y".to_string(),
+                Some(attrs),
+            ))],
             RuleScope::Flight,
             Utc::now(),
             None,

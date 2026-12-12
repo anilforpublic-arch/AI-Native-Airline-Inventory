@@ -11,13 +11,13 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use num_traits::cast::ToPrimitive;
 use order_core::{
     Order, OrderError, OrderPaymentStatus, OrderStatus, Passenger, PassengerDocumentType,
     PaymentGateway, Result,
 };
-use num_traits::cast::ToPrimitive;
-use sqlx::{FromRow, PgPool};
 use sqlx::types::{BigDecimal, Json};
+use sqlx::{FromRow, PgPool};
 use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -85,11 +85,21 @@ pub trait OrderStore: Send + Sync {
 
     async fn get_order(&self, id: Uuid) -> Result<Option<(OrderRecord, Vec<PassengerRecord>)>>;
 
-    async fn get_order_by_order_id(&self, order_id: &str) -> Result<Option<(OrderRecord, Vec<PassengerRecord>)>>;
+    async fn get_order_by_order_id(
+        &self,
+        order_id: &str,
+    ) -> Result<Option<(OrderRecord, Vec<PassengerRecord>)>>;
 
-    async fn list_orders(&self, query: crate::api::OrderListQuery) -> Result<(Vec<(OrderRecord, Vec<PassengerRecord>)>, Option<String>)>;
+    async fn list_orders(
+        &self,
+        query: crate::api::OrderListQuery,
+    ) -> Result<(Vec<(OrderRecord, Vec<PassengerRecord>)>, Option<String>)>;
 
-    async fn update_order(&self, id: Uuid, req: crate::api::OrderUpdateRequest) -> Result<OrderRecord>;
+    async fn update_order(
+        &self,
+        id: Uuid,
+        req: crate::api::OrderUpdateRequest,
+    ) -> Result<OrderRecord>;
 
     /// Mock payment authorization (FR-ORD-04..06, PRD §3.4.1)
     async fn authorize_payment(
@@ -202,7 +212,9 @@ impl OrderStore for MemoryStore {
 
         let passengers = build_passengers(order.id, &req.passengers)?;
 
-        let record = OrderRecord { order: order.clone() };
+        let record = OrderRecord {
+            order: order.clone(),
+        };
 
         {
             let mut order_ids = self.order_ids.write().await;
@@ -229,7 +241,10 @@ impl OrderStore for MemoryStore {
         }
     }
 
-    async fn get_order_by_order_id(&self, order_id: &str) -> Result<Option<(OrderRecord, Vec<PassengerRecord>)>> {
+    async fn get_order_by_order_id(
+        &self,
+        order_id: &str,
+    ) -> Result<Option<(OrderRecord, Vec<PassengerRecord>)>> {
         let order_ids = self.order_ids.read().await;
         if let Some(id) = order_ids.get(order_id) {
             let id = *id;
@@ -240,7 +255,10 @@ impl OrderStore for MemoryStore {
         }
     }
 
-    async fn list_orders(&self, query: crate::api::OrderListQuery) -> Result<(Vec<(OrderRecord, Vec<PassengerRecord>)>, Option<String>)> {
+    async fn list_orders(
+        &self,
+        query: crate::api::OrderListQuery,
+    ) -> Result<(Vec<(OrderRecord, Vec<PassengerRecord>)>, Option<String>)> {
         let orders = self.orders.read().await;
         let mut filtered: Vec<OrderRecord> = orders.values().cloned().collect();
 
@@ -263,7 +281,11 @@ impl OrderStore for MemoryStore {
         filtered.sort_by(|a, b| b.order.created_at.cmp(&a.order.created_at));
 
         let limit = query.limit.unwrap_or(50).min(200) as usize;
-        let start = query.cursor.as_deref().and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+        let start = query
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0);
         if start >= filtered.len() {
             return Ok((Vec::new(), None));
         }
@@ -274,12 +296,20 @@ impl OrderStore for MemoryStore {
             let passengers = self.passengers_for(record.order.id).await;
             page.push((record.clone(), passengers));
         }
-        let next_cursor = if end < filtered.len() { Some(end.to_string()) } else { None };
+        let next_cursor = if end < filtered.len() {
+            Some(end.to_string())
+        } else {
+            None
+        };
 
         Ok((page, next_cursor))
     }
 
-    async fn update_order(&self, id: Uuid, req: crate::api::OrderUpdateRequest) -> Result<OrderRecord> {
+    async fn update_order(
+        &self,
+        id: Uuid,
+        req: crate::api::OrderUpdateRequest,
+    ) -> Result<OrderRecord> {
         let mut orders = self.orders.write().await;
         let record = orders.get_mut(&id).ok_or(OrderError::NotFound(id))?;
 
@@ -318,7 +348,9 @@ impl OrderStore for MemoryStore {
             .await?
             .ok_or(OrderError::NotFound(req.order_id))?;
 
-        if record.order.status != OrderStatus::Created && record.order.status != OrderStatus::PaymentAuthorized {
+        if record.order.status != OrderStatus::Created
+            && record.order.status != OrderStatus::PaymentAuthorized
+        {
             return Err(OrderError::InvalidState(record.order.status));
         }
 
@@ -332,8 +364,12 @@ impl OrderStore for MemoryStore {
 
         let response = gateway.authorize(payment_req).await?;
 
-        record.order.transition_status(OrderStatus::PaymentAuthorized)?;
-        record.order.update_payment_status(OrderPaymentStatus::Authorized);
+        record
+            .order
+            .transition_status(OrderStatus::PaymentAuthorized)?;
+        record
+            .order
+            .update_payment_status(OrderPaymentStatus::Authorized);
         record.order.updated_at = Utc::now();
         record.order.version += 1;
 
@@ -345,7 +381,9 @@ impl OrderStore for MemoryStore {
 
     async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord> {
         let mut orders = self.orders.write().await;
-        let record = orders.get_mut(&req.order_id).ok_or(OrderError::NotFound(req.order_id))?;
+        let record = orders
+            .get_mut(&req.order_id)
+            .ok_or(OrderError::NotFound(req.order_id))?;
 
         if record.order.version != req.version {
             return Err(OrderError::Validation(format!(
@@ -357,7 +395,9 @@ impl OrderStore for MemoryStore {
         record.order.transition_status(OrderStatus::Cancelled)?;
         // Cancel before ticketing refunds any authorized payment
         if record.order.payment_status == OrderPaymentStatus::Authorized {
-            record.order.update_payment_status(OrderPaymentStatus::Refunded);
+            record
+                .order
+                .update_payment_status(OrderPaymentStatus::Refunded);
         }
         record.order.updated_at = Utc::now();
         record.order.version += 1;
@@ -368,7 +408,9 @@ impl OrderStore for MemoryStore {
 
     async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord> {
         let mut orders = self.orders.write().await;
-        let record = orders.get_mut(&req.order_id).ok_or(OrderError::NotFound(req.order_id))?;
+        let record = orders
+            .get_mut(&req.order_id)
+            .ok_or(OrderError::NotFound(req.order_id))?;
 
         if record.order.version != req.version {
             return Err(OrderError::Validation(format!(
@@ -378,7 +420,9 @@ impl OrderStore for MemoryStore {
         }
 
         record.order.transition_status(OrderStatus::Refunded)?;
-        record.order.update_payment_status(OrderPaymentStatus::Refunded);
+        record
+            .order
+            .update_payment_status(OrderPaymentStatus::Refunded);
         record.order.updated_at = Utc::now();
         record.order.version += 1;
 
@@ -420,8 +464,9 @@ impl PostgresStore {
 
     fn row_to_order(row: OrderRow) -> Result<Order> {
         let itinerary_legs: Vec<order_core::ItineraryLeg> =
-            serde_json::from_value(row.itinerary_legs.0)
-                .map_err(|e| OrderError::Internal(format!("itinerary_legs deserialization failed: {e}")))?;
+            serde_json::from_value(row.itinerary_legs.0).map_err(|e| {
+                OrderError::Internal(format!("itinerary_legs deserialization failed: {e}"))
+            })?;
 
         Ok(Order {
             id: row.id,
@@ -448,12 +493,12 @@ impl PostgresStore {
             first_name: row.first_name,
             last_name: row.last_name,
             date_of_birth: row.date_of_birth,
-            document_type: row
-                .document_type
-                .as_deref()
-                .and_then(|s| {
-                    serde_json::from_value::<PassengerDocumentType>(serde_json::Value::String(s.to_string())).ok()
-                }),
+            document_type: row.document_type.as_deref().and_then(|s| {
+                serde_json::from_value::<PassengerDocumentType>(serde_json::Value::String(
+                    s.to_string(),
+                ))
+                .ok()
+            }),
             document_number: row.document_number,
             nationality: row.nationality,
             loyalty_number: row.loyalty_number,
@@ -517,7 +562,11 @@ impl OrderStore for PostgresStore {
 
         let passengers = build_passengers(order.id, &req.passengers)?;
 
-        let mut tx = self.pool.begin().await.map_err(|e| Self::map_sqlx_err(e, None))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let total_amount = to_bigdecimal(order.total_amount)?;
         let itinerary_legs_json = Json(serde_json::to_value(&order.itinerary_legs)?);
@@ -562,7 +611,11 @@ impl OrderStore for PostgresStore {
             .bind(&p.first_name)
             .bind(&p.last_name)
             .bind(p.date_of_birth)
-            .bind(p.document_type.as_ref().map(|d| serde_json::to_value(d).ok().and_then(|v| v.as_str().map(String::from))))
+            .bind(p.document_type.as_ref().map(|d| {
+                serde_json::to_value(d)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+            }))
             .bind(p.document_number.as_deref())
             .bind(p.nationality.as_deref())
             .bind(p.loyalty_number.as_deref())
@@ -596,11 +649,17 @@ impl OrderStore for PostgresStore {
                 .await
                 .map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        let passengers = passenger_rows.into_iter().map(Self::row_to_passenger).collect();
+        let passengers = passenger_rows
+            .into_iter()
+            .map(Self::row_to_passenger)
+            .collect();
         Ok(Some((OrderRecord { order }, passengers)))
     }
 
-    async fn get_order_by_order_id(&self, order_id: &str) -> Result<Option<(OrderRecord, Vec<PassengerRecord>)>> {
+    async fn get_order_by_order_id(
+        &self,
+        order_id: &str,
+    ) -> Result<Option<(OrderRecord, Vec<PassengerRecord>)>> {
         let row: Option<OrderRow> = sqlx::query_as("SELECT * FROM orders WHERE order_id = $1")
             .bind(order_id)
             .fetch_optional(&self.pool)
@@ -618,14 +677,24 @@ impl OrderStore for PostgresStore {
                 .await
                 .map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        let passengers = passenger_rows.into_iter().map(Self::row_to_passenger).collect();
+        let passengers = passenger_rows
+            .into_iter()
+            .map(Self::row_to_passenger)
+            .collect();
         Ok(Some((OrderRecord { order }, passengers)))
     }
 
-    async fn list_orders(&self, query: crate::api::OrderListQuery) -> Result<(Vec<(OrderRecord, Vec<PassengerRecord>)>, Option<String>)> {
+    async fn list_orders(
+        &self,
+        query: crate::api::OrderListQuery,
+    ) -> Result<(Vec<(OrderRecord, Vec<PassengerRecord>)>, Option<String>)> {
         // Fixed-slot query: filters always bound; NULL means "no filter".
         let limit = query.limit.unwrap_or(50).min(200) as i64;
-        let start: i64 = query.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let start: i64 = query
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
         let status = query.status.map(order_status_to_db);
         let payment_status = query.payment_status.map(payment_status_to_db);
 
@@ -667,22 +736,32 @@ impl OrderStore for PostgresStore {
 
         let mut page = Vec::with_capacity(records.len());
         for record in records {
-            let passenger_rows: Vec<PassengerRow> = sqlx::query_as(
-                "SELECT * FROM passengers WHERE order_id = $1 ORDER BY created_at",
-            )
-            .bind(record.order.id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| Self::map_sqlx_err(e, None))?;
-            let passengers = passenger_rows.into_iter().map(Self::row_to_passenger).collect();
+            let passenger_rows: Vec<PassengerRow> =
+                sqlx::query_as("SELECT * FROM passengers WHERE order_id = $1 ORDER BY created_at")
+                    .bind(record.order.id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| Self::map_sqlx_err(e, None))?;
+            let passengers = passenger_rows
+                .into_iter()
+                .map(Self::row_to_passenger)
+                .collect();
             page.push((record, passengers));
         }
 
         Ok((page, next_cursor))
     }
 
-    async fn update_order(&self, id: Uuid, req: crate::api::OrderUpdateRequest) -> Result<OrderRecord> {
-        let mut tx = self.pool.begin().await.map_err(|e| Self::map_sqlx_err(e, None))?;
+    async fn update_order(
+        &self,
+        id: Uuid,
+        req: crate::api::OrderUpdateRequest,
+    ) -> Result<OrderRecord> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let row: Option<OrderRow> = sqlx::query_as("SELECT * FROM orders WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -690,7 +769,10 @@ impl OrderStore for PostgresStore {
             .await
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        let mut order = row.map(Self::row_to_order).transpose()?.ok_or(OrderError::NotFound(id))?;
+        let mut order = row
+            .map(Self::row_to_order)
+            .transpose()?
+            .ok_or(OrderError::NotFound(id))?;
 
         if order.version != req.version {
             return Err(OrderError::Validation(format!(
@@ -761,7 +843,9 @@ impl OrderStore for PostgresStore {
             .await?
             .ok_or(OrderError::NotFound(req.order_id))?;
 
-        if record.order.status != OrderStatus::Created && record.order.status != OrderStatus::PaymentAuthorized {
+        if record.order.status != OrderStatus::Created
+            && record.order.status != OrderStatus::PaymentAuthorized
+        {
             return Err(OrderError::InvalidState(record.order.status));
         }
 
@@ -775,8 +859,12 @@ impl OrderStore for PostgresStore {
 
         let response = gateway.authorize(payment_req).await?;
 
-        record.order.transition_status(OrderStatus::PaymentAuthorized)?;
-        record.order.update_payment_status(OrderPaymentStatus::Authorized);
+        record
+            .order
+            .transition_status(OrderStatus::PaymentAuthorized)?;
+        record
+            .order
+            .update_payment_status(OrderPaymentStatus::Authorized);
         record.order.updated_at = Utc::now();
 
         // expected_version is the version that was loaded from the DB; the two
@@ -789,7 +877,11 @@ impl OrderStore for PostgresStore {
         // Run the UPDATE inside the same transaction that loaded the row so the
         // optimistic concurrency check compares against the row still held at
         // load_version (mirrors update_order, store.rs:681).
-        let mut tx = self.pool.begin().await.map_err(|e| Self::map_sqlx_err(e, None))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
         let result = sqlx::query(
             r#"
             UPDATE orders SET status = $2, payment_status = $3, ticket_number = $4,
@@ -821,7 +913,11 @@ impl OrderStore for PostgresStore {
     }
 
     async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord> {
-        let mut tx = self.pool.begin().await.map_err(|e| Self::map_sqlx_err(e, None))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let row: Option<OrderRow> = sqlx::query_as("SELECT * FROM orders WHERE id = $1 FOR UPDATE")
             .bind(req.order_id)
@@ -829,7 +925,10 @@ impl OrderStore for PostgresStore {
             .await
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        let mut order = row.map(Self::row_to_order).transpose()?.ok_or(OrderError::NotFound(req.order_id))?;
+        let mut order = row
+            .map(Self::row_to_order)
+            .transpose()?
+            .ok_or(OrderError::NotFound(req.order_id))?;
 
         if order.version != req.version {
             return Err(OrderError::Validation(format!(
@@ -874,7 +973,11 @@ impl OrderStore for PostgresStore {
     }
 
     async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord> {
-        let mut tx = self.pool.begin().await.map_err(|e| Self::map_sqlx_err(e, None))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let row: Option<OrderRow> = sqlx::query_as("SELECT * FROM orders WHERE id = $1 FOR UPDATE")
             .bind(req.order_id)
@@ -882,7 +985,10 @@ impl OrderStore for PostgresStore {
             .await
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        let mut order = row.map(Self::row_to_order).transpose()?.ok_or(OrderError::NotFound(req.order_id))?;
+        let mut order = row
+            .map(Self::row_to_order)
+            .transpose()?
+            .ok_or(OrderError::NotFound(req.order_id))?;
 
         if order.version != req.version {
             return Err(OrderError::Validation(format!(

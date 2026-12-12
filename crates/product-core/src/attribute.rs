@@ -55,10 +55,14 @@ pub struct AttributeCreate {
 impl AttributeCreate {
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
-            return Err(ProductError::AttributeValidation("Attribute name cannot be empty".to_string()));
+            return Err(ProductError::AttributeValidation(
+                "Attribute name cannot be empty".to_string(),
+            ));
         }
         if self.data_type == AttributeDataType::Enum && self.allowed_values.is_none() {
-            return Err(ProductError::AttributeValidation("Enum attributes require allowed_values".to_string()));
+            return Err(ProductError::AttributeValidation(
+                "Enum attributes require allowed_values".to_string(),
+            ));
         }
         Ok(())
     }
@@ -107,8 +111,9 @@ mod tests {
             data_type: AttributeDataType::String,
             allowed_values: None,
             is_inventory_relevant: true,
-        }).unwrap();
-        
+        })
+        .unwrap();
+
         assert!(attr.validate_value(&json!("flex")).is_ok());
         assert!(attr.validate_value(&json!(123)).is_err());
     }
@@ -119,14 +124,15 @@ mod tests {
         allowed.insert("value".to_string(), json!("value"));
         allowed.insert("flex".to_string(), json!("flex"));
         allowed.insert("premium".to_string(), json!("premium"));
-        
+
         let attr = Attribute::new(AttributeCreate {
             name: "fare_brand".to_string(),
             data_type: AttributeDataType::Enum,
             allowed_values: Some(allowed),
             is_inventory_relevant: true,
-        }).unwrap();
-        
+        })
+        .unwrap();
+
         assert!(attr.validate_value(&json!("flex")).is_ok());
         assert!(attr.validate_value(&json!("invalid")).is_err());
     }
@@ -138,8 +144,9 @@ mod tests {
             data_type: AttributeDataType::Boolean,
             allowed_values: None,
             is_inventory_relevant: true,
-        }).unwrap();
-        
+        })
+        .unwrap();
+
         assert!(attr.validate_value(&json!(true)).is_ok());
         assert!(attr.validate_value(&json!(false)).is_ok());
         assert!(attr.validate_value(&json!("true")).is_err());

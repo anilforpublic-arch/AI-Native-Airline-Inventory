@@ -15,7 +15,7 @@ pub enum Action {
     ModifyAllocation(InventoryAction),
     #[serde(rename = "set_capacity_cap")]
     SetCapacityCap(InventoryAction),
-    
+
     // Pricing domain actions
     #[serde(rename = "set_price_modifier")]
     SetPriceModifier(PricingAction),
@@ -43,10 +43,14 @@ impl Action {
 
     pub fn domain(&self) -> RuleDomain {
         match self {
-            Action::OpenAllocation(_) | Action::CloseAllocation(_) 
-                | Action::ModifyAllocation(_) | Action::SetCapacityCap(_) => RuleDomain::Inventory,
-            Action::SetPriceModifier(_) | Action::SetBasePrice(_) 
-                | Action::ApplyDiscount(_) | Action::ApplySurcharge(_) => RuleDomain::Pricing,
+            Action::OpenAllocation(_)
+            | Action::CloseAllocation(_)
+            | Action::ModifyAllocation(_)
+            | Action::SetCapacityCap(_) => RuleDomain::Inventory,
+            Action::SetPriceModifier(_)
+            | Action::SetBasePrice(_)
+            | Action::ApplyDiscount(_)
+            | Action::ApplySurcharge(_) => RuleDomain::Pricing,
         }
     }
 }
@@ -68,10 +72,14 @@ pub enum ActionType {
 impl ActionType {
     pub fn domain(&self) -> RuleDomain {
         match self {
-            ActionType::OpenAllocation | ActionType::CloseAllocation 
-                | ActionType::ModifyAllocation | ActionType::SetCapacityCap => RuleDomain::Inventory,
-            ActionType::SetPriceModifier | ActionType::SetBasePrice 
-                | ActionType::ApplyDiscount | ActionType::ApplySurcharge => RuleDomain::Pricing,
+            ActionType::OpenAllocation
+            | ActionType::CloseAllocation
+            | ActionType::ModifyAllocation
+            | ActionType::SetCapacityCap => RuleDomain::Inventory,
+            ActionType::SetPriceModifier
+            | ActionType::SetBasePrice
+            | ActionType::ApplyDiscount
+            | ActionType::ApplySurcharge => RuleDomain::Pricing,
         }
     }
 }
@@ -135,7 +143,12 @@ impl InventoryAction {
         }
     }
 
-    pub fn modify(cabin: String, attribute_combination: Option<BTreeMap<String, String>>, capacity: Option<i32>, capacity_pct: Option<i32>) -> Self {
+    pub fn modify(
+        cabin: String,
+        attribute_combination: Option<BTreeMap<String, String>>,
+        capacity: Option<i32>,
+        capacity_pct: Option<i32>,
+    ) -> Self {
         Self {
             attribute_combination,
             cabin,
@@ -238,7 +251,7 @@ mod tests {
     fn inventory_action_serialization() {
         let mut attrs = BTreeMap::new();
         attrs.insert("refundable".to_string(), "true".to_string());
-        
+
         let action = InventoryAction::open("Y".to_string(), Some(attrs));
         let json = serde_json::to_string(&action).unwrap();
         assert!(json.contains("cabin"));

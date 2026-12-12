@@ -26,10 +26,7 @@ pub fn router(state: AppState) -> Router {
         // Order creation (N7) confirms a hold via POST /v1/holds/{id}/confirm;
         // these endpoints also give the E2E suite a clean way to exercise the
         // confirm/release transitions and their 409 failure modes.
-        .route(
-            "/v1/holds/{hold_id}/confirm",
-            post(handlers::confirm_hold),
-        )
+        .route("/v1/holds/{hold_id}/confirm", post(handlers::confirm_hold))
         .route("/v1/holds/{hold_id}/release", post(handlers::release_hold))
         .route(
             "/v1/inventory/guardrails",

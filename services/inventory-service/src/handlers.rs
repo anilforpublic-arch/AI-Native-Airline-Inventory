@@ -345,17 +345,16 @@ pub async fn create_flight(
         Err(response) => return response,
     };
     match state.store.create_flight(data).await {
-        Ok(flight) => (
-            StatusCode::CREATED,
-            Json(FlightView::from_data(&flight)),
-        )
-            .into_response(),
+        Ok(flight) => (StatusCode::CREATED, Json(FlightView::from_data(&flight))).into_response(),
         Err(err) => map_store_error(err),
     }
 }
 
 /// GET /v1/flights/{flight_id}
-pub async fn get_flight(State(state): State<AppState>, Path(flight_id): Path<uuid::Uuid>) -> Response {
+pub async fn get_flight(
+    State(state): State<AppState>,
+    Path(flight_id): Path<uuid::Uuid>,
+) -> Response {
     match state.store.get_flight(flight_id).await {
         Ok(Some(flight)) => Json(FlightView::from_data(&flight)).into_response(),
         Ok(None) => error_response(

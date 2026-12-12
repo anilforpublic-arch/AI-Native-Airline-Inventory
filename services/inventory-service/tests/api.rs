@@ -171,11 +171,7 @@ async fn hold_spans_multi_leg_itinerary_atomically() {
 #[tokio::test]
 async fn health_returns_ok() {
     let response = seeded_app()
-        .oneshot(
-            Request::get("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);

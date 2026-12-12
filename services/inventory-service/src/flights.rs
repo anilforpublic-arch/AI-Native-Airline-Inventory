@@ -173,17 +173,11 @@ pub fn default_bucket_splits(cabin: &str) -> Vec<(BTreeMap<String, serde_json::V
             ));
         }
         "W" => splits.push((
-            BTreeMap::from([(
-                "fare_type".to_string(),
-                serde_json::json!("premium_flex"),
-            )]),
+            BTreeMap::from([("fare_type".to_string(), serde_json::json!("premium_flex"))]),
             50,
         )),
         "C" => splits.push((
-            BTreeMap::from([(
-                "fare_type".to_string(),
-                serde_json::json!("business_flex"),
-            )]),
+            BTreeMap::from([("fare_type".to_string(), serde_json::json!("business_flex"))]),
             60,
         )),
         _ => {}
@@ -400,9 +394,8 @@ pub fn cabin_current_of(
         .iter()
         .map(|(cabin, ledger)| {
             let bucket_sum: u32 = ledger.buckets.iter().map(|b| b.state.capacity).sum();
-            let pool_committed = ledger.pool.state.blocked
-                + ledger.pool.state.holds
-                + ledger.pool.state.confirmed;
+            let pool_committed =
+                ledger.pool.state.blocked + ledger.pool.state.holds + ledger.pool.state.confirmed;
             let committed: u32 = ledger
                 .records()
                 .map(|r| r.state.blocked + r.state.holds + r.state.confirmed)
@@ -435,10 +428,7 @@ pub fn apply_adjustments(
         match &adj.action {
             CapacityAction::AdjustPool(new_pool) => {
                 let ledger = flight.cabins.get_mut(&adj.cabin).ok_or_else(|| {
-                    StoreError::Internal(format!(
-                        "missing ledger {}/{}",
-                        flight_id, adj.cabin
-                    ))
+                    StoreError::Internal(format!("missing ledger {}/{}", flight_id, adj.cabin))
                 })?;
                 let bucket_sum: u32 = ledger.buckets.iter().map(|b| b.state.capacity).sum();
                 ledger.pool.state.capacity = *new_pool;
@@ -474,7 +464,13 @@ pub fn apply_adjustments(
 mod tests {
     use super::*;
 
-    fn cur(cabin: &str, bucket_sum: u32, pool_capacity: u32, pool_committed: u32, committed: u32) -> CabinCurrent {
+    fn cur(
+        cabin: &str,
+        bucket_sum: u32,
+        pool_capacity: u32,
+        pool_committed: u32,
+        committed: u32,
+    ) -> CabinCurrent {
         CabinCurrent {
             cabin: cabin.to_string(),
             bucket_sum,
@@ -553,7 +549,8 @@ mod tests {
     #[test]
     fn plan_rejects_below_committed() {
         let current = vec![cur("Y", 122, 54, 0, 180)];
-        let (violations, _) = plan_capacity_change(&current, &BTreeMap::from([("Y".to_string(), 170)]));
+        let (violations, _) =
+            plan_capacity_change(&current, &BTreeMap::from([("Y".to_string(), 170)]));
         assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("committed seats 180"));
     }
@@ -562,9 +559,12 @@ mod tests {
     fn plan_rejects_pool_committed_overflow() {
         // Pool carries 60 committed seats; resizing it to 28 breaks the floor.
         let current = vec![cur("Y", 122, 54, 60, 60)];
-        let (violations, _) = plan_capacity_change(&current, &BTreeMap::from([("Y".to_string(), 150)]));
+        let (violations, _) =
+            plan_capacity_change(&current, &BTreeMap::from([("Y".to_string(), 150)]));
         assert_eq!(violations.len(), 1);
-        assert!(violations[0].message.contains("resized pool capacity would be 28"));
+        assert!(violations[0]
+            .message
+            .contains("resized pool capacity would be 28"));
     }
 
     #[test]
@@ -595,14 +595,18 @@ mod tests {
         let current = vec![cur("C", 7, 5, 0, 0)];
         let (violations, _) = plan_capacity_change(&current, &BTreeMap::new());
         assert_eq!(violations.len(), 1);
-        assert!(violations[0].message.contains("exceeds the new cabin total 0"));
+        assert!(violations[0]
+            .message
+            .contains("exceeds the new cabin total 0"));
     }
 
     #[test]
     fn plan_opens_new_cabin() {
         let current = vec![cur("Y", 122, 54, 0, 0)];
-        let (violations, adjustments) =
-            plan_capacity_change(&current, &BTreeMap::from([("Y".to_string(), 176), ("W".to_string(), 12)]));
+        let (violations, adjustments) = plan_capacity_change(
+            &current,
+            &BTreeMap::from([("Y".to_string(), 176), ("W".to_string(), 12)]),
+        );
         assert!(violations.is_empty());
         assert_eq!(
             adjustments,
@@ -633,14 +637,26 @@ mod tests {
         };
         assert!(validate_flight_create(&base).is_ok());
         base.departure_airport = "den".to_string();
-        assert!(matches!(validate_flight_create(&base), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            validate_flight_create(&base),
+            Err(StoreError::Invalid(_))
+        ));
         base.departure_airport = "DEN".to_string();
         base.flight_number = "  ".to_string();
-        assert!(matches!(validate_flight_create(&base), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            validate_flight_create(&base),
+            Err(StoreError::Invalid(_))
+        ));
         base.flight_number = "AX900".to_string();
         base.total_seats = BTreeMap::new();
-        assert!(matches!(validate_flight_create(&base), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            validate_flight_create(&base),
+            Err(StoreError::Invalid(_))
+        ));
         base.total_seats = BTreeMap::from([("Y".to_string(), 0)]);
-        assert!(matches!(validate_flight_create(&base), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            validate_flight_create(&base),
+            Err(StoreError::Invalid(_))
+        ));
     }
 }
