@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::api::{
     ErrorBody, MockPaymentAuthorizeRequest, MockPaymentAuthorizeResponse, OrderCancelRequest,
-    OrderCreateRequest, OrderListQuery, OrderPage, OrderRefundRequest, OrderResponse,
-    OrderUpdateRequest, ServicingResponse,
+    OrderListQuery, OrderPage, OrderRefundRequest, OrderResponse, OrderUpdateRequest,
+    ServicingResponse,
 };
 use crate::store::AppState;
 
@@ -138,14 +138,26 @@ pub async fn cancel_order(
     State(state): State<AppState>,
     Path(order_id): Path<Uuid>,
     Json(req): Json<OrderCancelRequest>,
+    headers: http::HeaderMap,
 ) -> Response {
+    // Extract caller identity from headers for ownership enforcement
+    let caller_id = match headers.get(http::header::AUTHORIZATION) {
+        Some(h) => {
+            let h = h.to_str().unwrap_or("");
+            // Parse UUID from JWT or session - in this service we use X-Caller-ID header
+            // For now, fall back to order_id if no auth header (legacy)
+            h.parse::<Uuid>().ok()
+        }
+        None => None,
+    };
+
     match state
         .store
-        .cancel_order(crate::api::OrderCancelRequest {
+        .cancel_order(crate::api::order_core::OrderCancelRequest {
             order_id,
             reason: req.reason,
             version: req.version,
-        })
+        }, caller_id)
         .await
     {
         Ok(record) => (

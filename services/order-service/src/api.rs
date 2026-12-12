@@ -1,5 +1,5 @@
-//! Order Service API types
-//! PRD §3.4, §4.6.5
+/// Order Service API types
+/// PRD §3.4, §4.6.5
 
 use chrono::{DateTime, Utc};
 use order_core::{
@@ -282,6 +282,7 @@ pub struct OrderChangeRequest {
 #[derive(Debug, Deserialize)]
 pub struct OrderCancelRequest {
     pub order_id: Uuid,
+    pub customer_id: Uuid,
     pub reason: String,
     pub version: i64,
 }
@@ -290,6 +291,7 @@ pub struct OrderCancelRequest {
 #[derive(Debug, Deserialize)]
 pub struct OrderRefundRequest {
     pub order_id: Uuid,
+    pub customer_id: Uuid,
     pub amount: Option<f64>, // None = full refund
     pub reason: String,
     pub version: i64,

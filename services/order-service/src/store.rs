@@ -107,11 +107,11 @@ pub trait OrderStore: Send + Sync {
         req: crate::api::MockPaymentAuthorizeRequest,
     ) -> Result<(OrderRecord, order_core::MockPaymentResponse)>;
 
-    /// Cancel an order (FR-ORD servicing)
-    async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord>;
+    /// Cancel an order (FR-ORD servicing). Caller must own the order.
+    async fn cancel_order(&self, req: crate::api::OrderCancelRequest, caller_id: Uuid) -> Result<OrderRecord>;
 
-    /// Refund an order (FR-ORD servicing)
-    async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord>;
+    /// Refund an order (FR-ORD servicing). Caller must own the order.
+    async fn refund_order(&self, req: crate::api::OrderRefundRequest, caller_id: Uuid) -> Result<OrderRecord>;
 }
 
 /// Shared construction of itinerary legs from a create/change request.
