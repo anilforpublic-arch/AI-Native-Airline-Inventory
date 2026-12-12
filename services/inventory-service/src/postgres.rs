@@ -315,6 +315,12 @@ impl PostgresStore {
         Ok(store)
     }
 
+    /// Returns the underlying connection pool (test hook for asserting outbox
+    /// rows against `outbox_events`).
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     async fn run_migrations(&self) -> Result<(), StoreError> {
         MIGRATOR
             .run(&self.pool)
@@ -639,10 +645,10 @@ impl PostgresStore {
                     seats: u32_of(leg.seats)?,
                 });
         }
-        for ((flight_id, cabin), hold_legs) in groups {
+        for ((flight_id, cabin), hold_legs) in &groups {
             let ledger = world
                 .flight_mut(&flight_id)
-                .and_then(|flight| flight.cabins.get_mut(&cabin))
+                .and_then(|flight| flight.cabins.get_mut(cabin.as_str()))
                 .ok_or_else(|| {
                     StoreError::Internal(format!("missing ledger {flight_id}/{cabin}"))
                 })?;
@@ -651,6 +657,28 @@ impl PostgresStore {
                 .map_err(StoreError::from_inventory)?;
         }
         self.write_back(tx, &world, &snapshot).await?;
+
+        // §8.4 `inventory.seat.released` {flight_id, cabin, seats, timestamp}
+        // — one per released leg, atomic with the expired-hold release.
+        for hold_legs in groups.values() {
+            for leg in hold_legs {
+                let payload = serde_json::json!({
+                    "flight_id": leg.flight_id.to_string(),
+                    "cabin": leg.cabin,
+                    "seats": leg.seats,
+                    "timestamp": outbox_value(&now, "timestamp")?,
+                });
+                emit_outbox_tx(
+                    tx,
+                    "inventory",
+                    leg.flight_id,
+                    "inventory.seat.released",
+                    "seat.released",
+                    &payload,
+                )
+                .await?;
+            }
+        }
 
         sqlx::query("UPDATE seat_holds SET status = 'expired' WHERE id = ANY($1)")
             .bind(&expired)
@@ -678,7 +706,7 @@ impl PostgresStore {
         Ok(expired)
     }
 
-    async fn expire_due(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
+    pub async fn expire_due(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let mut tx = self
             .pool
             .begin()
@@ -1071,6 +1099,26 @@ impl InventoryStore for PostgresStore {
         )
         .await?;
 
+        // §8.4 `inventory.seat.allocated` {flight_id, cabin, seats, timestamp}
+        // — one per hold leg, atomic with the hold write.
+        for leg in &hold.legs {
+            let payload = serde_json::json!({
+                "flight_id": leg.flight_id.to_string(),
+                "cabin": leg.cabin,
+                "seats": leg.seats,
+                "timestamp": outbox_value(&now, "timestamp")?,
+            });
+            emit_outbox_tx(
+                &mut tx,
+                "inventory",
+                leg.flight_id,
+                "inventory.seat.allocated",
+                "seat.allocated",
+                &payload,
+            )
+            .await?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1233,6 +1281,26 @@ impl InventoryStore for PostgresStore {
         )
         .await?;
 
+        // §8.4 `inventory.seat.allocated` {flight_id, cabin, seats, timestamp}
+        // — one per confirmed leg, atomic with the hold→confirm write.
+        for leg in &legs {
+            let payload = serde_json::json!({
+                "flight_id": leg.flight_id.to_string(),
+                "cabin": leg.cabin,
+                "seats": u32_of(leg.seats)?,
+                "timestamp": outbox_value(&now, "timestamp")?,
+            });
+            emit_outbox_tx(
+                &mut tx,
+                "inventory",
+                leg.flight_id,
+                "inventory.seat.allocated",
+                "seat.allocated",
+                &payload,
+            )
+            .await?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1331,6 +1399,26 @@ impl InventoryStore for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // §8.4 `inventory.seat.released` {flight_id, cabin, seats, timestamp}
+        // — one per released leg, atomic with the hold release write.
+        for leg in &legs {
+            let payload = serde_json::json!({
+                "flight_id": leg.flight_id.to_string(),
+                "cabin": leg.cabin,
+                "seats": u32_of(leg.seats)?,
+                "timestamp": outbox_value(&now, "timestamp")?,
+            });
+            emit_outbox_tx(
+                &mut tx,
+                "inventory",
+                leg.flight_id,
+                "inventory.seat.released",
+                "seat.released",
+                &payload,
+            )
+            .await?;
+        }
 
         tx.commit()
             .await
