@@ -36,7 +36,7 @@ Status legend used below:
 | 1. Product Catalog (FR-PRT) | 13 | 6 | 5 | 1 | 1 | N12 (backend complete: N1–N3e) |
 | 2. Inventory / Model C (FR-INV) | 12 | 7 | 4 | 1 | 0 | N4, N5, N6, N12 |
 | 3. Rules Engine (FR-RUL) | 10 | 3 | 1 | 4 | 1 (2 rows) | N5, N12 |
-| 4. O&D Control (FR-OD) | 9 | 0 | 2 | 6 | 1 | N4 |
+| 4. O&D Control (FR-OD) | 9 | 0 | 3 | 5 | 1 | N4 (allocation API slice complete: job-10) |
 | 5. Holds & Lifecycle (FR-HLD) | 14 | 8 | 3 | 2 | 1 | N7, N8, N12 |
 | 6. Offers (FR-OFR) | 12 | 2 | 4 | 5 | 0 | N6, N12 |
 | 7. Orders (FR-ORD) | 10 | 2 | 2 | 6 | 0 | N7, N12 |
@@ -112,14 +112,14 @@ Iteration-0 change: `list_rules` fixed-slot SQL (old dynamic `$n` bound only lim
 
 | ID | Feature (short) | Phase | Status | Detail / remaining work | Owner |
 |---|---|---|---|---|---|
-| FR-OD-01 | OD_Pair / OD_Allocation model | MVP | Partial | tables in migration 0003; no service/endpoints | N4 |
-| FR-OD-02 | O&D availability = min constrained across legs | MVP | Partial | min exists; allocation constraint not applied | N4 |
+| FR-OD-01 | OD_Pair / OD_Allocation model | MVP | Partial\* | tables in migration 0003; allocation management API + constrained availability implemented (job-10 slice); nesting semantics not enforced, no pair CRUD | N4 |
+| FR-OD-02 | O&D availability = min constrained across legs | MVP | Partial\* | per-leg `od_constrained_available` = min(sellable, in-effect limit) implemented; `itinerary_available` remains min of unconstrained legs (full ADR formula deferred) | N4 |
 | FR-OD-03 | Connecting booking decrements all legs atomically | MVP | Partial | atomic multi-leg sell/hold implemented + tested in core; not exercised via order flow | N6, N7 |
 | FR-OD-04 | Servicing adjusts all legs atomically | MVP | Gap | order servicing missing | N7 |
 | FR-OD-05 | RM limits editor (UI + API, effective dates) | MVP | Gap | — | N4, N12 |
 | FR-OD-06 | AI limit recommendations under guardrails | MVP | Gap | no AI service (Q: one autonomy model per D19/DD-01) | N11 |
 | FR-OD-07 | Network-flow optimizer | P2+ | Boundary | — | — |
-| FR-OD-08 | /v1/od/allocations API | MVP | Gap | in OpenAPI contract only | N4 |
+| FR-OD-08 | /v1/od/allocations API | MVP | Impl\* | GET/POST /v1/od/allocations + GET/PUT /{id} implemented on both backends (optimistic locking, duplicate-window 409); RM UI + AI recommendations still open | N4 |
 | FR-OD-09 | Approval-only tightening = config change | MVP | Impl\* | design constraint honored: guardrail scope model to gain `od_pair` (DD-01) in migration 0006 | N1 |
 
 ## 6. Inventory Lifecycle & Seat Holds (FR-HLD) — PRD §3.2.5

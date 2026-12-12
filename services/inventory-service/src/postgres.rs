@@ -15,10 +15,13 @@ use crate::flights::{
     FlightListQuery, FlightPage, SwapOutcome,
 };
 use crate::store::{
-    default_guardrails, demo_bucket_specs, demo_cabin_totals, demo_flight_seeds, seed_record_id,
-    AncillaryCapData, AncillaryConsumeRequest, AvailabilityLegRecord, AvailabilityLegSpec,
-    AvailabilityResult, GuardrailRecord, HoldLegRecord, HoldRecord, HoldRequest, InventoryStore,
-    RecordData, StoreError, DEMO_FLIGHT_ID, DEMO_GUARDRAIL_ID,
+    constrained_available, default_guardrails, demo_bucket_specs, demo_cabin_totals,
+    demo_flight_seeds, seed_record_id, validate_od_allocation_fields, AncillaryCapData,
+    AncillaryConsumeRequest, AvailabilityLegRecord, AvailabilityLegSpec, AvailabilityResult,
+    GuardrailRecord, HoldLegRecord, HoldRecord, HoldRequest, InventoryStore,
+    OdAllocationCreateData, OdAllocationData, OdAllocationListQuery, OdAllocationPage,
+    OdAllocationUpdateData, RecordData, StoreError, DEMO_ALLOCATION_ID, DEMO_FLIGHT_ID,
+    DEMO_GUARDRAIL_ID, DEMO_OD_PAIR_ID,
 };
 
 /// Migrations embedded at compile time and executed with advisory locking (DD-08).
@@ -39,6 +42,41 @@ struct RecordRow {
     hold_seats: i32,
     confirmed_seats: i32,
     version: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct OdAllocationRow {
+    id: Uuid,
+    od_pair_id: Uuid,
+    leg_id: Uuid,
+    cabin: String,
+    allocation_limit: i32,
+    nesting_rule: serde_json::Value,
+    effective_from: DateTime<Utc>,
+    effective_to: Option<DateTime<Utc>>,
+    updated_by: Option<Uuid>,
+    version: i64,
+}
+
+const OD_ALLOCATION_COLUMNS: &str = "id, od_pair_id, leg_id, cabin, allocation_limit, nesting_rule, effective_from, effective_to, updated_by, version";
+
+fn row_to_od_allocation(row: &OdAllocationRow) -> Result<OdAllocationData, StoreError> {
+    Ok(OdAllocationData {
+        id: row.id,
+        od_pair_id: row.od_pair_id,
+        leg_id: row.leg_id,
+        cabin: row.cabin.clone(),
+        allocation_limit: u32_of(row.allocation_limit)?,
+        nesting_rule: row.nesting_rule.clone(),
+        effective_from: row.effective_from,
+        effective_to: row.effective_to,
+        updated_by: row.updated_by,
+        version: u64_of(row.version)?,
+    })
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
 }
 
 #[derive(Debug, FromRow)]
@@ -414,6 +452,30 @@ impl PostgresStore {
         // migration 0006 (capacity_cap), so the demo and fixture networks stay
         // consistent with the products catalog.
         self.seed_ancillary_caps().await?;
+        // Demo OD pair + allocation (mirrors MemoryStore::seed): DEN→LAX pair
+        // and one in-effect Y allocation on the demo flight so
+        // constrained-availability behaviour matches the in-memory backend.
+        sqlx::query(
+            "INSERT INTO od_pairs (id, origin, destination, via_legs, is_active, version)
+             VALUES ($1, 'DEN', 'LAX', $2, true, 1)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(DEMO_OD_PAIR_ID)
+        .bind(Json(serde_json::json!(["DEN-LAX"])))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(format!("seed od pair failed: {e}")))?;
+        sqlx::query(
+            "INSERT INTO od_allocations (id, od_pair_id, leg_id, cabin, allocation_limit, nesting_rule, effective_from, effective_to, version)
+             VALUES ($1, $2, $3, 'Y', 10, '{}'::jsonb, '2020-01-01T00:00:00Z'::timestamptz, NULL, 1)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(DEMO_ALLOCATION_ID)
+        .bind(DEMO_OD_PAIR_ID)
+        .bind(DEMO_FLIGHT_ID)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(format!("seed od allocation failed: {e}")))?;
         Ok(())
     }
 
@@ -930,7 +992,8 @@ impl InventoryStore for PostgresStore {
         &self,
         itinerary: &[AvailabilityLegSpec],
     ) -> Result<AvailabilityResult, StoreError> {
-        self.expire_due(Utc::now()).await?;
+        let now = Utc::now();
+        self.expire_due(now).await?;
         let flight_ids: Vec<Uuid> = itinerary.iter().map(|s| s.flight_id).collect();
         let existing: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM flights WHERE id = ANY($1)")
             .bind(&flight_ids)
@@ -981,9 +1044,51 @@ impl InventoryStore for PostgresStore {
             };
             itinerary_available =
                 Some(itinerary_available.map_or(leg_available, |m| m.min(leg_available)));
+            // OD-constrained value (Req 8): only when both pair and cabin are
+            // named; unknown pair in that case errors.
+            let od_constrained_available = match (spec.od_pair_id, &spec.cabin) {
+                (Some(pair_id), Some(cabin)) => {
+                    let pair_exists: Option<Uuid> =
+                        sqlx::query_scalar("SELECT id FROM od_pairs WHERE id = $1")
+                            .bind(pair_id)
+                            .fetch_optional(&self.pool)
+                            .await
+                            .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    if pair_exists.is_none() {
+                        return Err(StoreError::OdPairNotFound(pair_id));
+                    }
+                    let alloc_rows: Vec<OdAllocationRow> = sqlx::query_as(&format!(
+                        "SELECT {OD_ALLOCATION_COLUMNS} FROM od_allocations
+                         WHERE od_pair_id = $1 AND leg_id = $2 AND cabin = $3"
+                    ))
+                    .bind(pair_id)
+                    .bind(spec.flight_id)
+                    .bind(cabin)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    let allocs: Vec<OdAllocationData> = alloc_rows
+                        .iter()
+                        .map(row_to_od_allocation)
+                        .collect::<Result<_, _>>()?;
+                    Some(
+                        constrained_available(
+                            leg_available,
+                            Some(pair_id),
+                            Some(cabin.as_str()),
+                            &allocs,
+                            spec.flight_id,
+                            now,
+                        )
+                        .expect("pair and cabin both present"),
+                    )
+                }
+                _ => None,
+            };
             legs.push(AvailabilityLegRecord {
                 flight_id: spec.flight_id,
                 records,
+                od_constrained_available,
             });
         }
         Ok(AvailabilityResult {
@@ -1954,15 +2059,244 @@ impl InventoryStore for PostgresStore {
         })
     }
 
+    async fn list_od_allocations(
+        &self,
+        query: &OdAllocationListQuery,
+    ) -> Result<OdAllocationPage, StoreError> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 200);
+        let offset: i64 = match query.cursor.as_deref() {
+            Some(cursor) => cursor.parse().map_err(|_| {
+                StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset"))
+            })?,
+            None => 0,
+        };
+        if offset < 0 {
+            return Err(StoreError::Invalid(
+                "cursor must be a non-negative offset".to_string(),
+            ));
+        }
+        let rows: Vec<OdAllocationRow> = sqlx::query_as(&format!(
+            "SELECT {OD_ALLOCATION_COLUMNS} FROM od_allocations
+             WHERE ($1::uuid IS NULL OR od_pair_id = $1)
+             ORDER BY effective_from, id
+             OFFSET $2 LIMIT $3"
+        ))
+        .bind(query.od_pair_id)
+        .bind(offset)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let has_more = rows.len() as i64 > limit;
+        let mut items = Vec::with_capacity(rows.len().min(limit as usize));
+        for row in rows.into_iter().take(limit as usize) {
+            items.push(row_to_od_allocation(&row)?);
+        }
+        Ok(OdAllocationPage {
+            items,
+            next_cursor: if has_more {
+                Some((offset + limit).to_string())
+            } else {
+                None
+            },
+        })
+    }
+
+    async fn get_od_allocation(
+        &self,
+        allocation_id: Uuid,
+    ) -> Result<Option<OdAllocationData>, StoreError> {
+        let row: Option<OdAllocationRow> = sqlx::query_as(&format!(
+            "SELECT {OD_ALLOCATION_COLUMNS} FROM od_allocations WHERE id = $1"
+        ))
+        .bind(allocation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        row.as_ref().map(row_to_od_allocation).transpose()
+    }
+
+    async fn create_od_allocation(
+        &self,
+        req: OdAllocationCreateData,
+    ) -> Result<OdAllocationData, StoreError> {
+        validate_od_allocation_fields(&req.cabin, req.allocation_limit, req.nesting_rule.as_ref())?;
+        let pair_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM od_pairs WHERE id = $1")
+            .bind(req.od_pair_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if pair_exists.is_none() {
+            return Err(StoreError::OdPairNotFound(req.od_pair_id));
+        }
+        let leg_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM flights WHERE id = $1")
+            .bind(req.leg_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if leg_exists.is_none() {
+            return Err(StoreError::Invalid(format!(
+                "unknown leg_id {}",
+                req.leg_id
+            )));
+        }
+        let nesting_rule = req
+            .nesting_rule
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let effective_from = req.effective_from.unwrap_or_else(Utc::now);
+        // Insert without ON CONFLICT: the unique index violation (23505) is
+        // the race-proof duplicate check and maps to 409 conflict (never a
+        // 500 with raw DB text).
+        let result: Result<OdAllocationRow, sqlx::Error> = sqlx::query_as(&format!(
+            "INSERT INTO od_allocations (id, od_pair_id, leg_id, cabin, allocation_limit, nesting_rule, effective_from, effective_to, updated_by, version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, 1)
+             RETURNING {OD_ALLOCATION_COLUMNS}"
+        ))
+        .bind(Uuid::new_v4())
+        .bind(req.od_pair_id)
+        .bind(req.leg_id)
+        .bind(&req.cabin)
+        .bind(req.allocation_limit as i32)
+        .bind(Json(nesting_rule))
+        .bind(effective_from)
+        .bind(req.effective_to)
+        .fetch_one(&self.pool)
+        .await;
+        match result {
+            Ok(row) => row_to_od_allocation(&row),
+            Err(err) if is_unique_violation(&err) => Err(StoreError::Conflict(format!(
+                "allocation already exists for pair {} leg {} cabin {} effective_from {}",
+                req.od_pair_id, req.leg_id, req.cabin, effective_from
+            ))),
+            Err(err) => Err(StoreError::Internal(format!(
+                "od allocation insert failed: {err}"
+            ))),
+        }
+    }
+
+    async fn update_od_allocation(
+        &self,
+        allocation_id: Uuid,
+        req: OdAllocationUpdateData,
+    ) -> Result<OdAllocationData, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let existing_row: Option<OdAllocationRow> = sqlx::query_as(&format!(
+            "SELECT {OD_ALLOCATION_COLUMNS} FROM od_allocations WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(allocation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some(existing_row) = existing_row else {
+            return Err(StoreError::AllocationNotFound(allocation_id));
+        };
+        let existing = row_to_od_allocation(&existing_row)?;
+        if req.expected_version != existing.version {
+            return Err(StoreError::Conflict(format!(
+                "stale version {} for allocation {allocation_id} (current {})",
+                req.expected_version, existing.version
+            )));
+        }
+        let merged = OdAllocationData {
+            od_pair_id: req.od_pair_id.unwrap_or(existing.od_pair_id),
+            leg_id: req.leg_id.unwrap_or(existing.leg_id),
+            cabin: req.cabin.clone().unwrap_or(existing.cabin.clone()),
+            allocation_limit: req
+                .allocation_limit
+                .map(|v| v as u32)
+                .unwrap_or(existing.allocation_limit),
+            nesting_rule: req
+                .nesting_rule
+                .clone()
+                .unwrap_or(existing.nesting_rule.clone()),
+            effective_from: req.effective_from.unwrap_or(existing.effective_from),
+            effective_to: req.effective_to.unwrap_or(existing.effective_to),
+            ..existing.clone()
+        };
+        validate_od_allocation_fields(
+            &merged.cabin,
+            merged.allocation_limit as i64,
+            Some(&merged.nesting_rule),
+        )?;
+        let pair_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM od_pairs WHERE id = $1")
+            .bind(merged.od_pair_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if pair_exists.is_none() {
+            return Err(StoreError::OdPairNotFound(merged.od_pair_id));
+        }
+        let leg_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM flights WHERE id = $1")
+            .bind(merged.leg_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if leg_exists.is_none() {
+            return Err(StoreError::Invalid(format!(
+                "unknown leg_id {}",
+                merged.leg_id
+            )));
+        }
+        let updated_row: Result<Option<OdAllocationRow>, sqlx::Error> = sqlx::query_as(&format!(
+            "UPDATE od_allocations
+             SET od_pair_id = $2, leg_id = $3, cabin = $4, allocation_limit = $5,
+                 nesting_rule = $6, effective_from = $7, effective_to = $8,
+                 version = version + 1
+             WHERE id = $1 AND version = $9
+             RETURNING {OD_ALLOCATION_COLUMNS}"
+        ))
+        .bind(allocation_id)
+        .bind(merged.od_pair_id)
+        .bind(merged.leg_id)
+        .bind(&merged.cabin)
+        .bind(merged.allocation_limit as i32)
+        .bind(Json(merged.nesting_rule.clone()))
+        .bind(merged.effective_from)
+        .bind(merged.effective_to)
+        .bind(req.expected_version as i64)
+        .fetch_optional(&mut *tx)
+        .await;
+        match updated_row {
+            Ok(Some(row)) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                row_to_od_allocation(&row)
+            }
+            Ok(None) => Err(StoreError::Conflict(format!(
+                "stale version {} for allocation {allocation_id} (current {})",
+                req.expected_version, existing.version
+            ))),
+            Err(err) if is_unique_violation(&err) => Err(StoreError::Conflict(format!(
+                "allocation already exists for pair {} leg {} cabin {} effective_from {}",
+                merged.od_pair_id, merged.leg_id, merged.cabin, merged.effective_from
+            ))),
+            Err(err) => Err(StoreError::Internal(format!(
+                "od allocation update failed: {err}"
+            ))),
+        }
+    }
+
     /// Test utility (not exposed via any route): wipes transactional state
     /// and restores only the legacy demo seed. The deterministic fixture
     /// network (fixtures/seed-network.json) is NOT reloaded here; it is
     /// restored idempotently on the next service connect via
     /// `seed::load_fixture_network`.
     async fn reset(&self) -> Result<(), StoreError> {
+        // OD rows first: `od_allocations` FK-references `flights` and
+        // `od_pairs`, so deleting flights/pairs first would cascade-delete
+        // test allocations unpredictably. Clearing both tables here means
+        // `seed()` installs exactly the demo pair/allocation (Req 11).
         for statement in [
             "DELETE FROM seat_hold_legs",
             "DELETE FROM seat_holds",
+            "DELETE FROM od_allocations",
+            "DELETE FROM od_pairs",
             "DELETE FROM inventory_records",
             "DELETE FROM flights",
             "DELETE FROM guardrail_configs",
@@ -2590,9 +2924,15 @@ impl PostgresStore {
     /// restored idempotently on the next service connect via
     /// `seed::load_fixture_network`.
     async fn reset(&self) -> Result<(), StoreError> {
+        // OD rows first: `od_allocations` FK-references `flights` and
+        // `od_pairs`, so deleting flights/pairs first would cascade-delete
+        // test allocations unpredictably. Clearing both tables here means
+        // `seed()` installs exactly the demo pair/allocation (Req 11).
         for statement in [
             "DELETE FROM seat_hold_legs",
             "DELETE FROM seat_holds",
+            "DELETE FROM od_allocations",
+            "DELETE FROM od_pairs",
             "DELETE FROM inventory_records",
             "DELETE FROM flights",
             "DELETE FROM guardrail_configs",

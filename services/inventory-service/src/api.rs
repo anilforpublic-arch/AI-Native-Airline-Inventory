@@ -22,6 +22,8 @@ pub struct LegQuery {
     /// bucket stored with a real boolean.
     #[serde(default)]
     pub attributes: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub od_pair_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -282,4 +284,100 @@ pub struct EquipmentSwapResultView {
     pub applied: bool,
     pub invariant_violations: Vec<ViolationView>,
     pub recalculated_flights: u32,
+}
+
+// -- O&D allocations (OpenAPI ODAllocation / ODAllocationCreate /
+//    ODAllocationPage) ------------------------------------------------------
+
+/// Dates arrive as strings and are parsed in the handler so malformed input
+/// returns the `{code, message}` shape instead of an axum rejection body.
+/// `nesting_rule` stays a raw `Value` so non-object shapes reach validation
+/// (400 `invalid_request`) rather than a serde rejection.
+#[derive(Debug, Deserialize)]
+pub struct OdAllocationCreateRequest {
+    pub od_pair_id: Uuid,
+    pub leg_id: Uuid,
+    pub cabin: String,
+    pub allocation_limit: i64,
+    #[serde(default)]
+    pub nesting_rule: Option<serde_json::Value>,
+    #[serde(default)]
+    pub effective_from: Option<String>,
+    #[serde(default)]
+    pub effective_to: Option<String>,
+    #[serde(default)]
+    pub version: Option<u64>,
+}
+
+/// PUT body: same shape as create, but fields may be omitted (retain stored
+/// values). `effective_to` presence is tracked explicitly (serde collapses
+/// an absent field and an explicit `null` into the same `None`, so the raw
+/// keys are consulted in the handler): absent = retain, explicit `null` =
+/// clear, value = set.
+#[derive(Debug, Deserialize)]
+pub struct OdAllocationUpdateRequest {
+    #[serde(default)]
+    pub od_pair_id: Option<Uuid>,
+    #[serde(default)]
+    pub leg_id: Option<Uuid>,
+    #[serde(default)]
+    pub cabin: Option<String>,
+    #[serde(default)]
+    pub allocation_limit: Option<i64>,
+    #[serde(default)]
+    pub nesting_rule: Option<serde_json::Value>,
+    #[serde(default)]
+    pub effective_from: Option<String>,
+    #[serde(default)]
+    pub effective_to: Option<String>,
+    #[serde(default)]
+    pub version: Option<u64>,
+    /// Raw present-keys (filled by the handler via a second deserialize pass
+    /// over the same body — see `update_od_allocation`).
+    #[serde(skip)]
+    pub present_keys: std::collections::HashSet<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OdAllocationListQueryRequest {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub od_pair_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OdAllocationView {
+    pub id: Uuid,
+    pub od_pair_id: Uuid,
+    pub leg_id: Uuid,
+    pub cabin: String,
+    pub allocation_limit: u32,
+    pub nesting_rule: serde_json::Value,
+    pub effective_from: DateTime<Utc>,
+    pub effective_to: Option<DateTime<Utc>>,
+    pub updated_by: Option<Uuid>,
+    pub version: u64,
+}
+
+impl OdAllocationView {
+    pub fn from_data(data: &crate::store::OdAllocationData) -> Self {
+        Self {
+            id: data.id,
+            od_pair_id: data.od_pair_id,
+            leg_id: data.leg_id,
+            cabin: data.cabin.clone(),
+            allocation_limit: data.allocation_limit,
+            nesting_rule: data.nesting_rule.clone(),
+            effective_from: data.effective_from,
+            effective_to: data.effective_to,
+            updated_by: data.updated_by,
+            version: data.version,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct OdAllocationPageView {
+    pub items: Vec<OdAllocationView>,
+    pub next_cursor: Option<String>,
 }

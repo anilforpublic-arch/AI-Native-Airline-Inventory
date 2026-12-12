@@ -6,7 +6,9 @@ use chrono::Utc;
 use inventory_core::{HoldStatus, RecordType};
 use inventory_service::store::{
     demo_ancillary_products, AncillaryConsumeRequest, AppState, AvailabilityLegSpec, HoldLegSpec,
-    HoldRequest, InventoryStore, StoreError, DEMO_FLIGHT_ID, DEMO_FLIGHT_ID_RETURN,
+    HoldRequest, InventoryStore, OdAllocationCreateData, OdAllocationListQuery,
+    OdAllocationUpdateData, StoreError, DEMO_ALLOCATION_ID, DEMO_FLIGHT_ID, DEMO_FLIGHT_ID_RETURN,
+    DEMO_OD_PAIR_ID,
 };
 use serde_json::Value;
 use sqlx::Row;
@@ -16,6 +18,7 @@ async fn conformance(store: Arc<dyn InventoryStore>) {
     let y_leg = AvailabilityLegSpec {
         flight_id: DEMO_FLIGHT_ID,
         cabin: Some("Y".to_string()),
+        od_pair_id: None,
     };
 
     let result = store
@@ -42,6 +45,7 @@ async fn conformance(store: Arc<dyn InventoryStore>) {
         .availability(&[AvailabilityLegSpec {
             flight_id: Uuid::new_v4(),
             cabin: None,
+            od_pair_id: None,
         }])
         .await
         .unwrap_err();
@@ -51,6 +55,7 @@ async fn conformance(store: Arc<dyn InventoryStore>) {
         .availability(&[AvailabilityLegSpec {
             flight_id: DEMO_FLIGHT_ID,
             cabin: Some("F".to_string()),
+            od_pair_id: None,
         }])
         .await
         .unwrap_err();
@@ -138,10 +143,12 @@ async fn conformance(store: Arc<dyn InventoryStore>) {
             AvailabilityLegSpec {
                 flight_id: DEMO_FLIGHT_ID,
                 cabin: Some("Y".to_string()),
+                od_pair_id: None,
             },
             AvailabilityLegSpec {
                 flight_id: DEMO_FLIGHT_ID_RETURN,
                 cabin: Some("Y".to_string()),
+                od_pair_id: None,
             },
         ])
         .await
@@ -191,6 +198,7 @@ async fn y_available(store: &Arc<dyn InventoryStore>) -> u32 {
         .availability(&[AvailabilityLegSpec {
             flight_id: DEMO_FLIGHT_ID,
             cabin: Some("Y".to_string()),
+            od_pair_id: None,
         }])
         .await
         .unwrap()
@@ -245,6 +253,7 @@ async fn lifecycle_conformance(store: Arc<dyn InventoryStore>) {
         .availability(&[AvailabilityLegSpec {
             flight_id: DEMO_FLIGHT_ID,
             cabin: Some("Y".to_string()),
+            od_pair_id: None,
         }])
         .await
         .unwrap();
@@ -364,12 +373,195 @@ async fn lifecycle_conformance(store: Arc<dyn InventoryStore>) {
     assert!(matches!(err, StoreError::FlightNotFound(_)));
 }
 
+/// O&D allocation conformance (job-10 slice): create/list/get/update,
+/// duplicate-409, stale-version-409 and the constrained-availability minimum
+/// behave identically on both backends. Runs AFTER `reset()` so the demo
+/// pair/allocation are the only OD rows (see the callers).
+async fn od_allocation_conformance(store: Arc<dyn InventoryStore>) {
+    use chrono::TimeZone;
+
+    // Demo seed present exactly once (Req 11).
+    let demo = store
+        .get_od_allocation(DEMO_ALLOCATION_ID)
+        .await
+        .unwrap()
+        .expect("demo allocation seeded");
+    assert_eq!(demo.od_pair_id, DEMO_OD_PAIR_ID);
+    assert_eq!(demo.leg_id, DEMO_FLIGHT_ID);
+    assert_eq!(demo.cabin, "Y");
+    assert_eq!(demo.allocation_limit, 10);
+    assert_eq!(demo.version, 1);
+
+    // Constrained availability: demo limit 10 binds against sellable 176
+    // (fresh reset state — no holds yet in this section).
+    let constrained = store
+        .availability(&[AvailabilityLegSpec {
+            flight_id: DEMO_FLIGHT_ID,
+            cabin: Some("Y".to_string()),
+            od_pair_id: Some(DEMO_OD_PAIR_ID),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(constrained.legs[0].od_constrained_available, Some(10));
+    assert_eq!(constrained.itinerary_available, 176);
+
+    // Create an in-effect allocation with a later effective_from so it wins
+    // over the demo row for the same triple.
+    let created = store
+        .create_od_allocation(OdAllocationCreateData {
+            od_pair_id: DEMO_OD_PAIR_ID,
+            leg_id: DEMO_FLIGHT_ID,
+            cabin: "Y".to_string(),
+            allocation_limit: 5,
+            nesting_rule: Some(serde_json::json!({"protect": true})),
+            effective_from: Some(Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 0).unwrap()),
+            effective_to: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.version, 1);
+    assert_eq!(created.allocation_limit, 5);
+    assert_eq!(created.nesting_rule, serde_json::json!({"protect": true}));
+
+    let fetched = store.get_od_allocation(created.id).await.unwrap().unwrap();
+    assert_eq!(fetched, created);
+
+    // Duplicate (pair, leg, cabin, effective_from) -> Conflict on both backends.
+    let err = store
+        .create_od_allocation(OdAllocationCreateData {
+            od_pair_id: DEMO_OD_PAIR_ID,
+            leg_id: DEMO_FLIGHT_ID,
+            cabin: "Y".to_string(),
+            allocation_limit: 99,
+            nesting_rule: None,
+            effective_from: Some(Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 0).unwrap()),
+            effective_to: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "dup: {err:?}");
+
+    // The later in-effect row now wins: constrained = min(176, 5).
+    let constrained = store
+        .availability(&[AvailabilityLegSpec {
+            flight_id: DEMO_FLIGHT_ID,
+            cabin: Some("Y".to_string()),
+            od_pair_id: Some(DEMO_OD_PAIR_ID),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(constrained.legs[0].od_constrained_available, Some(5));
+
+    // List + filter: demo pair returns both rows; unknown pair returns empty.
+    let page = store
+        .list_od_allocations(&OdAllocationListQuery {
+            od_pair_id: Some(DEMO_OD_PAIR_ID),
+            cursor: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(page.next_cursor.is_none());
+    let empty = store
+        .list_od_allocations(&OdAllocationListQuery {
+            od_pair_id: Some(Uuid::new_v4()),
+            cursor: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(empty.items.is_empty());
+    assert!(empty.next_cursor.is_none());
+
+    // Update happy path: version increments by exactly 1.
+    let updated = store
+        .update_od_allocation(
+            created.id,
+            OdAllocationUpdateData {
+                od_pair_id: None,
+                leg_id: None,
+                cabin: None,
+                allocation_limit: Some(7),
+                nesting_rule: None,
+                effective_from: None,
+                effective_to: None,
+                expected_version: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.allocation_limit, 7);
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.nesting_rule, serde_json::json!({"protect": true}));
+
+    // Stale version -> Conflict, stored row unchanged.
+    let err = store
+        .update_od_allocation(
+            created.id,
+            OdAllocationUpdateData {
+                od_pair_id: None,
+                leg_id: None,
+                cabin: None,
+                allocation_limit: Some(999),
+                nesting_rule: None,
+                effective_from: None,
+                effective_to: None,
+                expected_version: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "stale: {err:?}");
+    let after = store.get_od_allocation(created.id).await.unwrap().unwrap();
+    assert_eq!(after.allocation_limit, 7);
+    assert_eq!(after.version, 2);
+
+    // Unknown allocation id -> AllocationNotFound; unknown pair -> OdPairNotFound.
+    assert!(store
+        .get_od_allocation(Uuid::new_v4())
+        .await
+        .unwrap()
+        .is_none());
+    let err = store
+        .update_od_allocation(
+            Uuid::new_v4(),
+            OdAllocationUpdateData {
+                od_pair_id: None,
+                leg_id: None,
+                cabin: None,
+                allocation_limit: Some(1),
+                nesting_rule: None,
+                effective_from: None,
+                effective_to: None,
+                expected_version: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::AllocationNotFound(_)));
+
+    // Unknown pair on availability (with cabin) -> OdPairNotFound.
+    let err = store
+        .availability(&[AvailabilityLegSpec {
+            flight_id: DEMO_FLIGHT_ID,
+            cabin: Some("Y".to_string()),
+            od_pair_id: Some(Uuid::new_v4()),
+        }])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::OdPairNotFound(_)));
+}
+
 #[tokio::test]
 async fn memory_conformance() {
     let state = AppState::memory();
     state.store.reset().await.unwrap();
     conformance(state.store.clone()).await;
-    lifecycle_conformance(state.store).await;
+    lifecycle_conformance(state.store.clone()).await;
+    // OD section needs a clean slate (demo rows only, no holds): reset first.
+    state.store.reset().await.unwrap();
+    od_allocation_conformance(state.store).await;
 }
 
 #[tokio::test]
@@ -379,7 +571,9 @@ async fn postgres_conformance() {
             let state = AppState::postgres(&url).await.unwrap();
             state.store.reset().await.unwrap();
             conformance(state.store.clone()).await;
-            lifecycle_conformance(state.store).await;
+            lifecycle_conformance(state.store.clone()).await;
+            state.store.reset().await.unwrap();
+            od_allocation_conformance(state.store).await;
         }
         Err(_) => {
             eprintln!("postgres_conformance skipped: DATABASE_URL not set");
