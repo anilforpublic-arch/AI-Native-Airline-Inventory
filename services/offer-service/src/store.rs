@@ -123,88 +123,98 @@ fn price_components(
 
             let component_product_code = &component.product_code;
 
-        for action in &result.actions_triggered {
-            match action {
-                Action::SetBasePrice(p) => {
-                    if p.product_code.is_none()
-                        || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
-                    {
+            for action in &result.actions_triggered {
+                match action {
+                    Action::SetBasePrice(p) => {
+                        if p.product_code.is_none()
+                            || p.product_code
+                                .as_ref()
+                                .map_or(false, |pc| pc == component_product_code)
+                        {
+                            if let Some(amount) = p.modifier_amount {
+                                adjusted_price = amount;
+                                modifiers.push(crate::api::PriceModifier {
+                                    rule_id: result.rule_id,
+                                    rule_name: result.rule_name.clone(),
+                                    modifier_type: "set_base_price".to_string(),
+                                    value: amount,
+                                });
+                            }
+                        }
+                        apply_bounds(p, &mut min_bound, &mut max_bound);
+                    }
+                    Action::SetPriceModifier(p) => {
+                        // Record-only: does not mutate the running price;
+                        // only logs the modifier entry.
+                        if let Some(pct) = p.modifier_pct {
+                            if p.product_code.is_none()
+                                || p.product_code
+                                    .as_ref()
+                                    .map_or(false, |pc| pc == component_product_code)
+                            {
+                                modifiers.push(crate::api::PriceModifier {
+                                    rule_id: result.rule_id,
+                                    rule_name: result.rule_name.clone(),
+                                    modifier_type: "set_price_modifier".to_string(),
+                                    value: pct as f64,
+                                });
+                            }
+                        }
                         if let Some(amount) = p.modifier_amount {
-                            adjusted_price = amount;
-                            modifiers.push(crate::api::PriceModifier {
-                                rule_id: result.rule_id,
-                                rule_name: result.rule_name.clone(),
-                                modifier_type: "set_base_price".to_string(),
-                                value: amount,
-                            });
+                            if p.product_code.is_none()
+                                || p.product_code
+                                    .as_ref()
+                                    .map_or(false, |pc| pc == component_product_code)
+                            {
+                                modifiers.push(crate::api::PriceModifier {
+                                    rule_id: result.rule_id,
+                                    rule_name: result.rule_name.clone(),
+                                    modifier_type: "set_price_modifier".to_string(),
+                                    value: amount,
+                                });
+                            }
                         }
+                        apply_bounds(p, &mut min_bound, &mut max_bound);
                     }
-                    apply_bounds(p, &mut min_bound, &mut max_bound);
-                }
-                Action::SetPriceModifier(p) => {
-                    // Record-only: does not mutate the running price;
-                    // only logs the modifier entry.
-                    if let Some(pct) = p.modifier_pct {
+                    Action::ApplyDiscount(p) => {
                         if p.product_code.is_none()
-                            || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
+                            || p.product_code
+                                .as_ref()
+                                .map_or(false, |pc| pc == component_product_code)
                         {
-                            modifiers.push(crate::api::PriceModifier {
-                                rule_id: result.rule_id,
-                                rule_name: result.rule_name.clone(),
-                                modifier_type: "set_price_modifier".to_string(),
-                                value: pct as f64,
-                            });
+                            if let Some(pct) = p.modifier_pct {
+                                adjusted_price *= 1.0 - pct.abs() as f64 / 100.0;
+                                modifiers.push(crate::api::PriceModifier {
+                                    rule_id: result.rule_id,
+                                    rule_name: result.rule_name.clone(),
+                                    modifier_type: "apply_discount".to_string(),
+                                    value: pct.abs() as f64,
+                                });
+                            }
                         }
+                        apply_bounds(p, &mut min_bound, &mut max_bound);
                     }
-                    if let Some(amount) = p.modifier_amount {
+                    Action::ApplySurcharge(p) => {
                         if p.product_code.is_none()
-                            || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
+                            || p.product_code
+                                .as_ref()
+                                .map_or(false, |pc| pc == component_product_code)
                         {
-                            modifiers.push(crate::api::PriceModifier {
-                                rule_id: result.rule_id,
-                                rule_name: result.rule_name.clone(),
-                                modifier_type: "set_price_modifier".to_string(),
-                                value: amount,
-                            });
+                            if let Some(pct) = p.modifier_pct {
+                                adjusted_price *= 1.0 + pct as f64 / 100.0;
+                                modifiers.push(crate::api::PriceModifier {
+                                    rule_id: result.rule_id,
+                                    rule_name: result.rule_name.clone(),
+                                    modifier_type: "apply_surcharge".to_string(),
+                                    value: pct as f64,
+                                });
+                            }
                         }
+                        apply_bounds(p, &mut min_bound, &mut max_bound);
                     }
-                    apply_bounds(p, &mut min_bound, &mut max_bound);
+                    _ => {}
                 }
-                Action::ApplyDiscount(p) => {
-                    if p.product_code.is_none()
-                        || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
-                    {
-                        if let Some(pct) = p.modifier_pct {
-                            adjusted_price *= 1.0 - pct.abs() as f64 / 100.0;
-                            modifiers.push(crate::api::PriceModifier {
-                                rule_id: result.rule_id,
-                                rule_name: result.rule_name.clone(),
-                                modifier_type: "apply_discount".to_string(),
-                                value: pct.abs() as f64,
-                            });
-                        }
-                    }
-                    apply_bounds(p, &mut min_bound, &mut max_bound);
-                }
-                Action::ApplySurcharge(p) => {
-                    if p.product_code.is_none()
-                        || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
-                    {
-                        if let Some(pct) = p.modifier_pct {
-                            adjusted_price *= 1.0 + pct as f64 / 100.0;
-                            modifiers.push(crate::api::PriceModifier {
-                                rule_id: result.rule_id,
-                                rule_name: result.rule_name.clone(),
-                                modifier_type: "apply_surcharge".to_string(),
-                                value: pct as f64,
-                            });
-                        }
-                    }
-                    apply_bounds(p, &mut min_bound, &mut max_bound);
-                }
-                _ => {}
             }
-        }
         }
 
         // Clamp to the intersection of all min/max bounds from fired rules.
