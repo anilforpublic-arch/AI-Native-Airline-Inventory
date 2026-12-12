@@ -2,7 +2,9 @@
 //! PRD §3.4, §4.6.5
 
 use chrono::{DateTime, Utc};
-use order_core::{OrderPaymentStatus, OrderStatus, ItineraryLeg, ItineraryLegCreate, PassengerCreate};
+use order_core::{
+    ItineraryLeg, ItineraryLegCreate, OrderPaymentStatus, OrderStatus, PassengerCreate,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -28,13 +30,21 @@ pub struct OrderResponse {
 }
 
 impl OrderResponse {
-    pub fn from_order(order: &crate::store::OrderRecord, passengers: Vec<crate::store::PassengerRecord>) -> Self {
+    pub fn from_order(
+        order: &crate::store::OrderRecord,
+        passengers: Vec<crate::store::PassengerRecord>,
+    ) -> Self {
         Self {
             id: order.order.id,
             order_id: order.order.order_id.clone(),
             offer_id: order.order.offer_id,
             hold_id: order.order.hold_id,
-            itinerary_legs: order.order.itinerary_legs.iter().map(ItineraryLegResponse::from_leg).collect(),
+            itinerary_legs: order
+                .order
+                .itinerary_legs
+                .iter()
+                .map(ItineraryLegResponse::from_leg)
+                .collect(),
             customer_id: order.order.customer_id,
             total_amount: order.order.total_amount,
             currency: order.order.currency.clone(),
@@ -44,7 +54,10 @@ impl OrderResponse {
             version: order.order.version,
             created_at: order.order.created_at,
             updated_at: order.order.updated_at,
-            passengers: passengers.iter().map(PassengerResponse::from_passenger).collect(),
+            passengers: passengers
+                .iter()
+                .map(PassengerResponse::from_passenger)
+                .collect(),
         }
     }
 }
@@ -100,7 +113,10 @@ impl PassengerResponse {
             first_name: passenger.first_name.clone(),
             last_name: passenger.last_name.clone(),
             date_of_birth: passenger.date_of_birth,
-            document_type: passenger.document_type.as_ref().map(|d| format!("{:?}", d).to_lowercase()),
+            document_type: passenger
+                .document_type
+                .as_ref()
+                .map(|d| format!("{:?}", d).to_lowercase()),
             document_number: passenger.document_number.clone(),
             nationality: passenger.nationality.clone(),
             loyalty_number: passenger.loyalty_number.clone(),

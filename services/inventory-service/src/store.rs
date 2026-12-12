@@ -255,15 +255,24 @@ pub trait InventoryStore: Send + Sync {
     /// All ancillary capacity records for a flight (per cabin × ancillary
     /// product), with remaining availability. Seat ledgers are untouched —
     /// ancillary caps never enter `WorldState` (BR-01 sums stay seat-only).
-    async fn list_ancillary_caps(&self, flight_id: Uuid) -> Result<Vec<AncillaryCapData>, StoreError>;
+    async fn list_ancillary_caps(
+        &self,
+        flight_id: Uuid,
+    ) -> Result<Vec<AncillaryCapData>, StoreError>;
     /// Consume `units` of an ancillary product's per-cabin cap (decremented
     /// when sold — FR-INV-12). Upserts the cap record if missing (Q27=A), so
     /// catalog additions get a record on first sale. Errors
     /// `InsufficientAvailability` (409) when the remaining cap is too small.
-    async fn consume_ancillary(&self, req: AncillaryConsumeRequest) -> Result<AncillaryCapData, StoreError>;
+    async fn consume_ancillary(
+        &self,
+        req: AncillaryConsumeRequest,
+    ) -> Result<AncillaryCapData, StoreError>;
     /// Restore `units` to an ancillary cap (cancellation path, N7). Saturates
     /// at zero; errors only if the cap record does not exist.
-    async fn restore_ancillary(&self, req: AncillaryConsumeRequest) -> Result<AncillaryCapData, StoreError>;
+    async fn restore_ancillary(
+        &self,
+        req: AncillaryConsumeRequest,
+    ) -> Result<AncillaryCapData, StoreError>;
     async fn guardrails_get(&self) -> Result<Vec<GuardrailRecord>, StoreError>;
     async fn guardrails_put(
         &self,
@@ -727,7 +736,10 @@ impl InventoryStore for MemoryStore {
         })
     }
 
-    async fn list_ancillary_caps(&self, flight_id: Uuid) -> Result<Vec<AncillaryCapData>, StoreError> {
+    async fn list_ancillary_caps(
+        &self,
+        flight_id: Uuid,
+    ) -> Result<Vec<AncillaryCapData>, StoreError> {
         // Fail fast if the flight is unknown (mirrors Postgres backend).
         {
             let meta = self.flight_meta.lock().unwrap();
@@ -752,9 +764,7 @@ impl InventoryStore for MemoryStore {
                     product_id: *product_id,
                     product_code: code,
                     total_capacity: cap.total,
-                    available_units: cap
-                        .total
-                        .saturating_sub(cap.blocked + cap.held + cap.sold),
+                    available_units: cap.total.saturating_sub(cap.blocked + cap.held + cap.sold),
                     held_units: cap.held,
                     sold_units: cap.sold,
                     blocked_units: cap.blocked,
@@ -764,7 +774,10 @@ impl InventoryStore for MemoryStore {
             .collect())
     }
 
-    async fn consume_ancillary(&self, req: AncillaryConsumeRequest) -> Result<AncillaryCapData, StoreError> {
+    async fn consume_ancillary(
+        &self,
+        req: AncillaryConsumeRequest,
+    ) -> Result<AncillaryCapData, StoreError> {
         let mut caps = self.ancillary_caps.lock().unwrap();
         let key = (req.flight_id, req.cabin.clone(), req.product_id);
         // Upsert-if-missing (Q27=A): a catalog addition gets a record on first
@@ -783,7 +796,9 @@ impl InventoryStore for MemoryStore {
                 version: 1,
             }
         });
-        let available = entry.total.saturating_sub(entry.blocked + entry.held + entry.sold);
+        let available = entry
+            .total
+            .saturating_sub(entry.blocked + entry.held + entry.sold);
         if req.units > available {
             return Err(StoreError::InsufficientAvailability {
                 cabin: req.cabin.clone(),
@@ -812,15 +827,16 @@ impl InventoryStore for MemoryStore {
         })
     }
 
-    async fn restore_ancillary(&self, req: AncillaryConsumeRequest) -> Result<AncillaryCapData, StoreError> {
+    async fn restore_ancillary(
+        &self,
+        req: AncillaryConsumeRequest,
+    ) -> Result<AncillaryCapData, StoreError> {
         let mut caps = self.ancillary_caps.lock().unwrap();
         let key = (req.flight_id, req.cabin.clone(), req.product_id);
-        let entry = caps
-            .get_mut(&key)
-            .ok_or(StoreError::Invalid(format!(
-                "no ancillary cap record for flight {} cabin {} product {}",
-                req.flight_id, req.cabin, req.product_id
-            )))?;
+        let entry = caps.get_mut(&key).ok_or(StoreError::Invalid(format!(
+            "no ancillary cap record for flight {} cabin {} product {}",
+            req.flight_id, req.cabin, req.product_id
+        )))?;
         entry.sold = entry.sold.saturating_sub(req.units);
         entry.version += 1;
         let cap = *entry;
@@ -890,18 +906,12 @@ impl InventoryStore for MemoryStore {
             .cloned()
             .collect();
         items.sort_by(|a, b| {
-            (
-                a.departure_date,
-                a.departure_time,
-                &a.flight_number,
-                a.id,
-            )
-                .cmp(&(
-                    b.departure_date,
-                    b.departure_time,
-                    &b.flight_number,
-                    b.id,
-                ))
+            (a.departure_date, a.departure_time, &a.flight_number, a.id).cmp(&(
+                b.departure_date,
+                b.departure_time,
+                &b.flight_number,
+                b.id,
+            ))
         });
         paginate_flight_page(items, query)
     }
@@ -960,9 +970,9 @@ impl InventoryStore for MemoryStore {
             let current = cabin_current_of(&world, flight_id)?;
             let (violations, adjustments) = plan_capacity_change(&current, &req.total_seats);
             if !violations.is_empty() {
-                return Err(StoreError::Conflict(
-                    crate::flights::violation_summary(&violations),
-                ));
+                return Err(StoreError::Conflict(crate::flights::violation_summary(
+                    &violations,
+                )));
             }
             apply_adjustments(&mut world, flight_id, &adjustments)?;
         }
@@ -1046,9 +1056,9 @@ fn paginate_flight_page(
 ) -> Result<FlightPage, StoreError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
     let offset: i64 = match query.cursor.as_deref() {
-        Some(cursor) => cursor.parse().map_err(|_| {
-            StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset"))
-        })?,
+        Some(cursor) => cursor
+            .parse()
+            .map_err(|_| StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset")))?,
         None => 0,
     };
     if offset < 0 {
@@ -1074,10 +1084,7 @@ fn paginate_flight_page(
         None
     };
     items.truncate(limit);
-    Ok(FlightPage {
-        items,
-        next_cursor,
-    })
+    Ok(FlightPage { items, next_cursor })
 }
 
 #[derive(Clone)]
@@ -1103,8 +1110,8 @@ impl AppState {
     /// sweeper reconciles and the TTL cache is simply absent.
     pub async fn postgres(url: &str) -> Result<Self, StoreError> {
         let redis_url = std::env::var("REDIS_URL").ok();
-        let store = crate::postgres::PostgresStore::connect_with_redis(url, redis_url.as_deref())
-            .await?;
+        let store =
+            crate::postgres::PostgresStore::connect_with_redis(url, redis_url.as_deref()).await?;
         let postgres = Arc::new(store);
         Ok(Self {
             store: postgres.clone(),

@@ -47,8 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|secs| *secs > 0)
             .unwrap_or(30);
         tokio::spawn(async move {
-            let mut ticker =
-                tokio::time::interval(std::time::Duration::from_secs(sweep_secs));
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(sweep_secs));
             // Never pile up sweeps if one overruns the interval.
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {

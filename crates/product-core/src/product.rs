@@ -96,16 +96,24 @@ pub struct ProductUpdate {
 impl ProductCreate {
     pub fn validate(&self) -> Result<()> {
         if self.code.is_empty() {
-            return Err(ProductError::InvalidCategory("Product code cannot be empty".to_string()));
+            return Err(ProductError::InvalidCategory(
+                "Product code cannot be empty".to_string(),
+            ));
         }
         if self.name.is_empty() {
-            return Err(ProductError::InvalidCategory("Product name cannot be empty".to_string()));
+            return Err(ProductError::InvalidCategory(
+                "Product name cannot be empty".to_string(),
+            ));
         }
         if self.base_price < 0.0 {
-            return Err(ProductError::InvalidCategory("Base price cannot be negative".to_string()));
+            return Err(ProductError::InvalidCategory(
+                "Base price cannot be negative".to_string(),
+            ));
         }
         if self.currency.len() != 3 {
-            return Err(ProductError::InvalidCategory("Currency must be 3-letter ISO code".to_string()));
+            return Err(ProductError::InvalidCategory(
+                "Currency must be 3-letter ISO code".to_string(),
+            ));
         }
 
         // Ancillaries and services require capacity_cap
@@ -135,13 +143,17 @@ impl ProductUpdate {
 
         if let Some(price) = self.base_price {
             if price < 0.0 {
-                return Err(ProductError::InvalidCategory("Base price cannot be negative".to_string()));
+                return Err(ProductError::InvalidCategory(
+                    "Base price cannot be negative".to_string(),
+                ));
             }
         }
 
         if let Some(currency) = &self.currency {
             if currency.len() != 3 {
-                return Err(ProductError::InvalidCategory("Currency must be 3-letter ISO code".to_string()));
+                return Err(ProductError::InvalidCategory(
+                    "Currency must be 3-letter ISO code".to_string(),
+                ));
             }
         }
 
@@ -179,7 +191,7 @@ impl Product {
 
     pub fn apply_update(&mut self, update: ProductUpdate) -> Result<()> {
         update.validate(self)?;
-        
+
         if update.version != self.version {
             return Err(ProductError::VersionConflict {
                 expected: self.version,
@@ -246,14 +258,15 @@ mod tests {
             currency: "USD".to_string(),
             capacity_cap: None,
             created_by: None,
-        }).unwrap();
+        })
+        .unwrap();
 
         assert_eq!(product.category, ProductCategory::Fare);
         assert_eq!(product.lifecycle, ProductLifecycle::Draft);
         assert!(product.capacity_cap.is_none());
     }
 
-    #[test] 
+    #[test]
     fn create_ancillary_product() {
         let product = Product::new(ProductCreate {
             code: "BAG-23KG".to_string(),
@@ -265,7 +278,8 @@ mod tests {
             currency: "USD".to_string(),
             capacity_cap: Some(200),
             created_by: None,
-        }).unwrap();
+        })
+        .unwrap();
 
         assert_eq!(product.category, ProductCategory::Ancillary);
         assert_eq!(product.capacity_cap, Some(200));
@@ -284,7 +298,10 @@ mod tests {
             capacity_cap: Some(100),
             created_by: None,
         });
-        assert!(matches!(result, Err(ProductError::FareCannotHaveCapacityCap)));
+        assert!(matches!(
+            result,
+            Err(ProductError::FareCannotHaveCapacityCap)
+        ));
     }
 
     #[test]
@@ -324,7 +341,8 @@ mod tests {
             currency: "USD".to_string(),
             capacity_cap: None,
             created_by: None,
-        }).unwrap();
+        })
+        .unwrap();
 
         // Valid update
         let update = ProductUpdate {
@@ -352,6 +370,9 @@ mod tests {
             lifecycle: None,
             version: 1, // Wrong version
         };
-        assert!(matches!(product.apply_update(update), Err(ProductError::VersionConflict { .. })));
+        assert!(matches!(
+            product.apply_update(update),
+            Err(ProductError::VersionConflict { .. })
+        ));
     }
 }

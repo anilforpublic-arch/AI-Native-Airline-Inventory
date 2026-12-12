@@ -1,4 +1,4 @@
-use crate::error::{RulesEngineError, Result};
+use crate::error::{Result, RulesEngineError};
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,7 +34,11 @@ impl RuleSchemaValidator {
         Ok(())
     }
 
-    pub fn validate_condition(&self, domain: &crate::RuleDomain, condition_json: &Value) -> Result<()> {
+    pub fn validate_condition(
+        &self,
+        domain: &crate::RuleDomain,
+        condition_json: &Value,
+    ) -> Result<()> {
         let condition_schema = get_condition_schema(domain);
         let condition_validator = compile_schema(condition_schema)?;
         if let Err(errors) = condition_validator.validate(condition_json) {
@@ -56,8 +60,9 @@ impl RuleSchemaValidator {
 }
 
 fn compile_schema(schema_json: Value) -> Result<Validator> {
-    Validator::new(&schema_json)
-        .map_err(|e| RulesEngineError::SchemaValidation(format!("Schema compilation failed: {}", e)))
+    Validator::new(&schema_json).map_err(|e| {
+        RulesEngineError::SchemaValidation(format!("Schema compilation failed: {}", e))
+    })
 }
 
 /// Schema version tracking
@@ -489,7 +494,9 @@ fn get_condition_schema(domain: &crate::RuleDomain) -> Value {
 
 fn get_action_schema(domain: &crate::RuleDomain) -> Value {
     match domain {
-        crate::RuleDomain::Inventory => inventory_rule_schema()["$defs"]["inventory_action"].clone(),
+        crate::RuleDomain::Inventory => {
+            inventory_rule_schema()["$defs"]["inventory_action"].clone()
+        }
         crate::RuleDomain::Pricing => pricing_rule_schema()["$defs"]["pricing_action"].clone(),
     }
 }
@@ -498,7 +505,9 @@ fn get_action_schema(domain: &crate::RuleDomain) -> Value {
 static VALIDATOR: OnceLock<RuleSchemaValidator> = OnceLock::new();
 
 pub fn get_validator() -> &'static RuleSchemaValidator {
-    VALIDATOR.get_or_init(|| RuleSchemaValidator::new().expect("Failed to initialize rule schema validator"))
+    VALIDATOR.get_or_init(|| {
+        RuleSchemaValidator::new().expect("Failed to initialize rule schema validator")
+    })
 }
 
 #[cfg(test)]

@@ -24,7 +24,9 @@ fn map_order_error(err: OrderError) -> Response {
     let (status, code) = match &err {
         OrderError::NotFound(_) => (StatusCode::NOT_FOUND, "order_not_found"),
         OrderError::DuplicateOrderId(_) => (StatusCode::CONFLICT, "duplicate_order_id"),
-        OrderError::InvalidStatusTransition { .. } => (StatusCode::CONFLICT, "invalid_status_transition"),
+        OrderError::InvalidStatusTransition { .. } => {
+            (StatusCode::CONFLICT, "invalid_status_transition")
+        }
         OrderError::InvalidState(_) => (StatusCode::CONFLICT, "invalid_order_state"),
         OrderError::HoldNotFound(_) => (StatusCode::CONFLICT, "hold_not_found"),
         OrderError::HoldExpired(_) => (StatusCode::CONFLICT, "hold_expired"),
@@ -61,10 +63,7 @@ pub async fn create_order(
 }
 
 /// Get order by internal UUID
-pub async fn get_order(
-    State(state): State<AppState>,
-    Path(order_id): Path<Uuid>,
-) -> Response {
+pub async fn get_order(State(state): State<AppState>, Path(order_id): Path<Uuid>) -> Response {
     match state.store.get_order(order_id).await {
         Ok(Some((record, passengers))) => {
             Json(OrderResponse::from_order(&record, passengers)).into_response()
@@ -87,7 +86,7 @@ pub async fn list_orders(
                 .collect(),
             next_cursor,
         })
-            .into_response(),
+        .into_response(),
         Err(err) => map_order_error(err),
     }
 }
@@ -105,13 +104,7 @@ pub async fn update_order(
                 Ok(Some((_, passengers))) => {
                     Json(OrderResponse::from_order(&record, passengers)).into_response()
                 }
-                _ => {
-                    Json(OrderResponse::from_order(
-                        &record,
-                        Vec::new(),
-                    ))
-                    .into_response()
-                }
+                _ => Json(OrderResponse::from_order(&record, Vec::new())).into_response(),
             }
         }
         Err(err) => map_order_error(err),

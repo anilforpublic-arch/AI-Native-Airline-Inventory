@@ -11,7 +11,10 @@ use offer_core::OfferError;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::api::{ErrorBody, OfferAcceptRequest, OfferCreateRequest, OfferListQuery, OfferPriceRequest, OfferResponse, OfferPage, OfferUpdateRequest, OfferAcceptResponse, OfferPriceResponse};
+use crate::api::{
+    ErrorBody, OfferAcceptRequest, OfferAcceptResponse, OfferCreateRequest, OfferListQuery,
+    OfferPage, OfferPriceRequest, OfferPriceResponse, OfferResponse, OfferUpdateRequest,
+};
 use crate::store::AppState;
 
 /// Map store errors to HTTP responses
@@ -20,7 +23,9 @@ fn map_offer_error(err: OfferError) -> Response {
     let (status, code) = match &err {
         OfferError::NotFound(_) => (StatusCode::NOT_FOUND, "offer_not_found"),
         OfferError::DuplicateOfferId(_) => (StatusCode::CONFLICT, "duplicate_offer_id"),
-        OfferError::InvalidStatusTransition { .. } => (StatusCode::BAD_REQUEST, "invalid_status_transition"),
+        OfferError::InvalidStatusTransition { .. } => {
+            (StatusCode::BAD_REQUEST, "invalid_status_transition")
+        }
         OfferError::Expired(_) => (StatusCode::BAD_REQUEST, "offer_expired"),
         OfferError::InvalidState(_) => (StatusCode::BAD_REQUEST, "invalid_offer_state"),
         OfferError::ComponentNotFound(_) => (StatusCode::BAD_REQUEST, "component_not_found"),
@@ -36,7 +41,8 @@ fn map_offer_error(err: OfferError) -> Response {
             code: code.to_string(),
             message: err.to_string(),
         }),
-    ).into_response()
+    )
+        .into_response()
 }
 
 /// Create offer
@@ -48,16 +54,14 @@ pub async fn create_offer(
         Ok(record) => (
             StatusCode::CREATED,
             Json(OfferResponse::from_offer(&record)),
-        ).into_response(),
+        )
+            .into_response(),
         Err(err) => map_offer_error(err),
     }
 }
 
 /// Get offer by ID
-pub async fn get_offer(
-    State(state): State<AppState>,
-    Path(offer_id): Path<Uuid>,
-) -> Response {
+pub async fn get_offer(State(state): State<AppState>, Path(offer_id): Path<Uuid>) -> Response {
     match state.store.get_offer(offer_id).await {
         Ok(Some(record)) => Json(OfferResponse::from_offer(&record)).into_response(),
         Ok(None) => map_offer_error(OfferError::NotFound(offer_id)),
@@ -74,7 +78,8 @@ pub async fn list_offers(
         Ok((offers, next_cursor)) => Json(OfferPage {
             items: offers.iter().map(OfferResponse::from_offer).collect(),
             next_cursor,
-        }).into_response(),
+        })
+        .into_response(),
         Err(err) => map_offer_error(err),
     }
 }
@@ -92,10 +97,7 @@ pub async fn update_offer(
 }
 
 /// Delete offer
-pub async fn delete_offer(
-    State(state): State<AppState>,
-    Path(offer_id): Path<Uuid>,
-) -> Response {
+pub async fn delete_offer(State(state): State<AppState>, Path(offer_id): Path<Uuid>) -> Response {
     match state.store.delete_offer(offer_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => map_offer_error(err),
@@ -121,10 +123,7 @@ pub async fn accept_offer(
     Json(req): Json<OfferAcceptRequest>,
 ) -> Response {
     match state.store.accept_offer(offer_id, req).await {
-        Ok(response) => (
-            StatusCode::CREATED,
-            Json(response),
-        ).into_response(),
+        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
         Err(err) => map_offer_error(err),
     }
 }

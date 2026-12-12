@@ -10,12 +10,10 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use offer_core::{
-    Offer, OfferComponent, OfferError, OfferStatus, Result,
-};
 use num_traits::cast::ToPrimitive;
-use sqlx::{FromRow, PgPool};
+use offer_core::{Offer, OfferComponent, OfferError, OfferStatus, Result};
 use sqlx::types::{BigDecimal, Json};
+use sqlx::{FromRow, PgPool};
 use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -53,18 +51,37 @@ fn to_bigdecimal(v: f64) -> Result<BigDecimal> {
 /// Offer store trait
 #[async_trait]
 pub trait OfferStore: Send + Sync {
-    async fn create_offer(&self, req: offer_core::OfferCreate, created_by: Option<Uuid>) -> Result<OfferRecord>;
+    async fn create_offer(
+        &self,
+        req: offer_core::OfferCreate,
+        created_by: Option<Uuid>,
+    ) -> Result<OfferRecord>;
     async fn get_offer(&self, id: Uuid) -> Result<Option<OfferRecord>>;
     async fn get_offer_by_offer_id(&self, offer_id: &str) -> Result<Option<OfferRecord>>;
-    async fn list_offers(&self, query: crate::api::OfferListQuery) -> Result<(Vec<OfferRecord>, Option<String>)>;
-    async fn update_offer(&self, id: Uuid, req: crate::api::OfferUpdateRequest) -> Result<OfferRecord>;
+    async fn list_offers(
+        &self,
+        query: crate::api::OfferListQuery,
+    ) -> Result<(Vec<OfferRecord>, Option<String>)>;
+    async fn update_offer(
+        &self,
+        id: Uuid,
+        req: crate::api::OfferUpdateRequest,
+    ) -> Result<OfferRecord>;
     async fn delete_offer(&self, id: Uuid) -> Result<()>;
 
     // Pricing
-    async fn price_offer(&self, offer_id: Uuid, req: crate::api::OfferPriceRequest) -> Result<crate::api::OfferPriceResponse>;
+    async fn price_offer(
+        &self,
+        offer_id: Uuid,
+        req: crate::api::OfferPriceRequest,
+    ) -> Result<crate::api::OfferPriceResponse>;
 
     // Acceptance
-    async fn accept_offer(&self, offer_id: Uuid, req: crate::api::OfferAcceptRequest) -> Result<crate::api::OfferAcceptResponse>;
+    async fn accept_offer(
+        &self,
+        offer_id: Uuid,
+        req: crate::api::OfferAcceptRequest,
+    ) -> Result<crate::api::OfferAcceptResponse>;
 }
 
 /// In-memory store implementation
@@ -116,7 +133,11 @@ impl MemoryStore {
 
 #[async_trait]
 impl OfferStore for MemoryStore {
-    async fn create_offer(&self, req: offer_core::OfferCreate, created_by: Option<Uuid>) -> Result<OfferRecord> {
+    async fn create_offer(
+        &self,
+        req: offer_core::OfferCreate,
+        created_by: Option<Uuid>,
+    ) -> Result<OfferRecord> {
         // Validate offer_id uniqueness before constructing
         {
             let mut offer_ids = self.offer_ids.write().await;
@@ -132,7 +153,10 @@ impl OfferStore for MemoryStore {
             offer_ids.insert(offer.offer_id.clone(), offer.id);
         }
 
-        let record = OfferRecord { offer: offer.clone(), created_by };
+        let record = OfferRecord {
+            offer: offer.clone(),
+            created_by,
+        };
         let mut offers = self.offers.write().await;
         offers.insert(offer.id, record.clone());
 
@@ -154,7 +178,10 @@ impl OfferStore for MemoryStore {
         }
     }
 
-    async fn list_offers(&self, query: crate::api::OfferListQuery) -> Result<(Vec<OfferRecord>, Option<String>)> {
+    async fn list_offers(
+        &self,
+        query: crate::api::OfferListQuery,
+    ) -> Result<(Vec<OfferRecord>, Option<String>)> {
         let offers = self.offers.read().await;
         let mut filtered: Vec<OfferRecord> = offers.values().cloned().collect();
 
@@ -171,19 +198,31 @@ impl OfferStore for MemoryStore {
         filtered.sort_by(|a, b| b.offer.created_at.cmp(&a.offer.created_at));
 
         let limit = query.limit.unwrap_or(50).min(200) as usize;
-        let start = query.cursor.as_deref().and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+        let start = query
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0);
         if start >= filtered.len() {
             return Ok((Vec::new(), None));
         }
         let end = (start + limit).min(filtered.len());
 
         let page = filtered[start..end].to_vec();
-        let next_cursor = if end < filtered.len() { Some(end.to_string()) } else { None };
+        let next_cursor = if end < filtered.len() {
+            Some(end.to_string())
+        } else {
+            None
+        };
 
         Ok((page, next_cursor))
     }
 
-    async fn update_offer(&self, id: Uuid, req: crate::api::OfferUpdateRequest) -> Result<OfferRecord> {
+    async fn update_offer(
+        &self,
+        id: Uuid,
+        req: crate::api::OfferUpdateRequest,
+    ) -> Result<OfferRecord> {
         let mut offers = self.offers.write().await;
         let record = offers.get_mut(&id).ok_or(OfferError::NotFound(id))?;
 
@@ -216,9 +255,15 @@ impl OfferStore for MemoryStore {
         Ok(())
     }
 
-    async fn price_offer(&self, offer_id: Uuid, _req: crate::api::OfferPriceRequest) -> Result<crate::api::OfferPriceResponse> {
+    async fn price_offer(
+        &self,
+        offer_id: Uuid,
+        _req: crate::api::OfferPriceRequest,
+    ) -> Result<crate::api::OfferPriceResponse> {
         let offers = self.offers.read().await;
-        let record = offers.get(&offer_id).ok_or(OfferError::NotFound(offer_id))?;
+        let record = offers
+            .get(&offer_id)
+            .ok_or(OfferError::NotFound(offer_id))?;
 
         let mut component_prices = Vec::new();
         let mut total = 0.0;
@@ -248,9 +293,15 @@ impl OfferStore for MemoryStore {
         })
     }
 
-    async fn accept_offer(&self, offer_id: Uuid, _req: crate::api::OfferAcceptRequest) -> Result<crate::api::OfferAcceptResponse> {
+    async fn accept_offer(
+        &self,
+        offer_id: Uuid,
+        _req: crate::api::OfferAcceptRequest,
+    ) -> Result<crate::api::OfferAcceptResponse> {
         let mut offers = self.offers.write().await;
-        let record = offers.get_mut(&offer_id).ok_or(OfferError::NotFound(offer_id))?;
+        let record = offers
+            .get_mut(&offer_id)
+            .ok_or(OfferError::NotFound(offer_id))?;
 
         if !record.offer.is_valid() {
             return Err(OfferError::InvalidState(record.offer.status));
@@ -292,8 +343,7 @@ impl PostgresStore {
     fn map_sqlx_err(e: sqlx::Error, offer_id: Option<&str>) -> OfferError {
         match &e {
             sqlx::Error::Database(db)
-                if db.code().as_deref() == Some("23505")
-                    && offer_id.is_some() =>
+                if db.code().as_deref() == Some("23505") && offer_id.is_some() =>
             {
                 OfferError::DuplicateOfferId(offer_id.unwrap().to_string())
             }
@@ -315,7 +365,9 @@ impl PostgresStore {
             components,
             validity_expires_at: row.validity_expires_at,
             status: status_from_db(&row.status),
-            ai_personalization_score: row.ai_personalization_score.map(|v| v.to_f64().unwrap_or(0.0)),
+            ai_personalization_score: row
+                .ai_personalization_score
+                .map(|v| v.to_f64().unwrap_or(0.0)),
             version: row.version,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -342,7 +394,11 @@ struct OfferRow {
 
 #[async_trait]
 impl OfferStore for PostgresStore {
-    async fn create_offer(&self, req: offer_core::OfferCreate, created_by: Option<Uuid>) -> Result<OfferRecord> {
+    async fn create_offer(
+        &self,
+        req: offer_core::OfferCreate,
+        created_by: Option<Uuid>,
+    ) -> Result<OfferRecord> {
         let offer = MemoryStore::build_offer(&req)?;
 
         let components_json = Json(
@@ -386,7 +442,13 @@ impl OfferStore for PostgresStore {
             .await
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        Ok(row.map(Self::row_to_offer).transpose()?.map(|offer| OfferRecord { offer, created_by: None }))
+        Ok(row
+            .map(Self::row_to_offer)
+            .transpose()?
+            .map(|offer| OfferRecord {
+                offer,
+                created_by: None,
+            }))
     }
 
     async fn get_offer_by_offer_id(&self, offer_id: &str) -> Result<Option<OfferRecord>> {
@@ -396,14 +458,27 @@ impl OfferStore for PostgresStore {
             .await
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        Ok(row.map(Self::row_to_offer).transpose()?.map(|offer| OfferRecord { offer, created_by: None }))
+        Ok(row
+            .map(Self::row_to_offer)
+            .transpose()?
+            .map(|offer| OfferRecord {
+                offer,
+                created_by: None,
+            }))
     }
 
-    async fn list_offers(&self, query: crate::api::OfferListQuery) -> Result<(Vec<OfferRecord>, Option<String>)> {
+    async fn list_offers(
+        &self,
+        query: crate::api::OfferListQuery,
+    ) -> Result<(Vec<OfferRecord>, Option<String>)> {
         // Fixed-slot query: every filter is always bound (NULL means "no filter").
         // Avoids the dynamic-placeholder/unbound-params bug of the previous version.
         let limit = query.limit.unwrap_or(50).min(200) as i64;
-        let start: i64 = query.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let start: i64 = query
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
         let status = query.status.map(status_to_db);
 
         let rows: Vec<OfferRow> = sqlx::query_as(
@@ -428,7 +503,12 @@ impl OfferStore for PostgresStore {
         let mut offers: Vec<OfferRecord> = rows
             .into_iter()
             .map(Self::row_to_offer)
-            .map(|o| o.map(|offer| OfferRecord { offer, created_by: None }))
+            .map(|o| {
+                o.map(|offer| OfferRecord {
+                    offer,
+                    created_by: None,
+                })
+            })
             .collect::<std::result::Result<_, OfferError>>()?;
 
         let next_cursor = if offers.len() as i64 > limit {
@@ -441,8 +521,16 @@ impl OfferStore for PostgresStore {
         Ok((offers, next_cursor))
     }
 
-    async fn update_offer(&self, id: Uuid, req: crate::api::OfferUpdateRequest) -> Result<OfferRecord> {
-        let mut tx = self.pool.begin().await.map_err(|e| Self::map_sqlx_err(e, None))?;
+    async fn update_offer(
+        &self,
+        id: Uuid,
+        req: crate::api::OfferUpdateRequest,
+    ) -> Result<OfferRecord> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let row: Option<OfferRow> = sqlx::query_as("SELECT * FROM offers WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -510,7 +598,10 @@ impl OfferStore for PostgresStore {
 
         tx.commit().await.map_err(|e| Self::map_sqlx_err(e, None))?;
 
-        Ok(OfferRecord { offer, created_by: None })
+        Ok(OfferRecord {
+            offer,
+            created_by: None,
+        })
     }
 
     async fn delete_offer(&self, id: Uuid) -> Result<()> {
@@ -522,8 +613,15 @@ impl OfferStore for PostgresStore {
         Ok(())
     }
 
-    async fn price_offer(&self, offer_id: Uuid, _req: crate::api::OfferPriceRequest) -> Result<crate::api::OfferPriceResponse> {
-        let record = self.get_offer(offer_id).await?.ok_or(OfferError::NotFound(offer_id))?;
+    async fn price_offer(
+        &self,
+        offer_id: Uuid,
+        _req: crate::api::OfferPriceRequest,
+    ) -> Result<crate::api::OfferPriceResponse> {
+        let record = self
+            .get_offer(offer_id)
+            .await?
+            .ok_or(OfferError::NotFound(offer_id))?;
 
         // TODO(N6): evaluate pricing rules via rules-engine against the offer
         // context (channel, loyalty tier, corporate contract) — FR-OFR-05..08.
@@ -556,8 +654,16 @@ impl OfferStore for PostgresStore {
         })
     }
 
-    async fn accept_offer(&self, offer_id: Uuid, req: crate::api::OfferAcceptRequest) -> Result<crate::api::OfferAcceptResponse> {
-        let mut tx = self.pool.begin().await.map_err(|e| Self::map_sqlx_err(e, None))?;
+    async fn accept_offer(
+        &self,
+        offer_id: Uuid,
+        req: crate::api::OfferAcceptRequest,
+    ) -> Result<crate::api::OfferAcceptResponse> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let row: Option<OfferRow> = sqlx::query_as("SELECT * FROM offers WHERE id = $1 FOR UPDATE")
             .bind(offer_id)
@@ -608,7 +714,9 @@ impl OfferStore for PostgresStore {
         // seat_holds(id, seats, status, expires_at, created_by_order, created_at)).
         // TODO(N6): call inventory-service to actually decrement/hold seats and
         // write seat_hold_legs(hold_id, flight_id, cabin, inventory_record_id, seats).
-        let seats = i32::try_from(req.passenger_details.len()).unwrap_or(1).max(1);
+        let seats = i32::try_from(req.passenger_details.len())
+            .unwrap_or(1)
+            .max(1);
         sqlx::query(
             r#"
             INSERT INTO seat_holds (id, seats, status, expires_at, created_by_order)

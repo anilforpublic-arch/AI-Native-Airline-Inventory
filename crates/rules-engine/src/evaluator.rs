@@ -1,6 +1,9 @@
 use crate::action::{RuleDomain, RuleScope};
-use crate::{Action, AdvancePurchase, Condition, ConditionField, ConditionOperator, ConditionValue, InventoryAction, PricingAction, Rule};
-use crate::error::{RulesEngineError, Result};
+use crate::error::{Result, RulesEngineError};
+use crate::{
+    Action, AdvancePurchase, Condition, ConditionField, ConditionOperator, ConditionValue,
+    InventoryAction, PricingAction, Rule,
+};
 use chrono::{DateTime, Datelike, NaiveTime, Utc};
 use inventory_core::AttributeCombination;
 use serde::{Deserialize, Serialize};
@@ -69,7 +72,14 @@ impl EvaluationContext {
         }
     }
 
-    pub fn with_flight(mut self, flight_id: Uuid, flight_number: String, departure: DateTime<Utc>, origin: String, destination: String) -> Self {
+    pub fn with_flight(
+        mut self,
+        flight_id: Uuid,
+        flight_number: String,
+        departure: DateTime<Utc>,
+        origin: String,
+        destination: String,
+    ) -> Self {
         self.flight_id = Some(flight_id);
         self.flight_number = Some(flight_number);
         self.departure_date = Some(departure);
@@ -90,7 +100,13 @@ impl EvaluationContext {
         self
     }
 
-    pub fn with_customer(mut self, segment: Option<String>, channel: Option<String>, loyalty_tier: Option<String>, corporate_id: Option<String>) -> Self {
+    pub fn with_customer(
+        mut self,
+        segment: Option<String>,
+        channel: Option<String>,
+        loyalty_tier: Option<String>,
+        corporate_id: Option<String>,
+    ) -> Self {
         self.segment = segment;
         self.channel = channel;
         self.loyalty_tier = loyalty_tier;
@@ -98,7 +114,12 @@ impl EvaluationContext {
         self
     }
 
-    pub fn with_product(mut self, product_code: String, attribute_combination: AttributeCombination, base_price: f64) -> Self {
+    pub fn with_product(
+        mut self,
+        product_code: String,
+        attribute_combination: AttributeCombination,
+        base_price: f64,
+    ) -> Self {
         self.product_code = Some(product_code);
         self.attribute_combination = Some(attribute_combination);
         self.base_price = Some(base_price);
@@ -174,7 +195,11 @@ impl RuleEvaluator {
     }
 
     /// Evaluate multiple rules, returning all matches sorted by priority (highest first)
-    pub fn evaluate_all(&self, rules: &[Rule], context: &EvaluationContext) -> Result<Vec<EvaluationResult>> {
+    pub fn evaluate_all(
+        &self,
+        rules: &[Rule],
+        context: &EvaluationContext,
+    ) -> Result<Vec<EvaluationResult>> {
         let mut results = Vec::new();
         for rule in rules {
             let result = self.evaluate(rule, context)?;
@@ -195,7 +220,7 @@ impl RuleEvaluator {
     ) -> Result<bool> {
         let actual = self.get_context_value(&condition.field, context)?;
         let matched = self.compare_values(&actual, &condition.operator, &condition.value)?;
-        
+
         matches.push(ConditionMatch {
             field: condition.field.field_name().to_string(),
             operator: condition.operator,
@@ -207,13 +232,16 @@ impl RuleEvaluator {
         Ok(matched)
     }
 
-    fn get_context_value(&self, field: &ConditionField, context: &EvaluationContext) -> Result<ConditionValue> {
+    fn get_context_value(
+        &self,
+        field: &ConditionField,
+        context: &EvaluationContext,
+    ) -> Result<ConditionValue> {
         match field {
-            ConditionField::TimeWindow { .. } => {
-                Ok(context.departure_time
-                    .map(|t| ConditionValue::String(t.format("%H:%M:%S").to_string()))
-                    .unwrap_or(ConditionValue::String("".to_string())))
-            }
+            ConditionField::TimeWindow { .. } => Ok(context
+                .departure_time
+                .map(|t| ConditionValue::String(t.format("%H:%M:%S").to_string()))
+                .unwrap_or(ConditionValue::String("".to_string()))),
             ConditionField::AdvancePurchase { .. } => {
                 if let Some(departure) = context.departure_date {
                     let days = (departure.date_naive() - context.now.date_naive()).num_days();
@@ -237,10 +265,16 @@ impl RuleEvaluator {
             ConditionField::CustomerSegment { segment } => Ok(ConditionValue::Object({
                 let mut map = BTreeMap::new();
                 if let Some(tier) = &segment.loyalty_tier {
-                    map.insert("loyalty_tier".to_string(), ConditionValue::String(tier.clone()));
+                    map.insert(
+                        "loyalty_tier".to_string(),
+                        ConditionValue::String(tier.clone()),
+                    );
                 }
                 if let Some(corp) = &segment.corporate_id {
-                    map.insert("corporate_id".to_string(), ConditionValue::String(corp.clone()));
+                    map.insert(
+                        "corporate_id".to_string(),
+                        ConditionValue::String(corp.clone()),
+                    );
                 }
                 map
             })),
@@ -254,18 +288,43 @@ impl RuleEvaluator {
         }
     }
 
-    fn compare_values(&self, actual: &ConditionValue, operator: &ConditionOperator, expected: &ConditionValue) -> Result<bool> {
+    fn compare_values(
+        &self,
+        actual: &ConditionValue,
+        operator: &ConditionOperator,
+        expected: &ConditionValue,
+    ) -> Result<bool> {
         match (actual, expected, operator) {
             (ConditionValue::Integer(a), ConditionValue::Integer(e), op) => Ok(op.compare(*a, *e)),
             (ConditionValue::Float(a), ConditionValue::Float(e), op) => Ok(op.compare(*a, *e)),
-            (ConditionValue::Integer(a), ConditionValue::Float(e), op) => Ok(op.compare(*a as f64, *e)),
-            (ConditionValue::Float(a), ConditionValue::Integer(e), op) => Ok(op.compare(*a, *e as f64)),
-            (ConditionValue::String(a), ConditionValue::String(e), ConditionOperator::Eq) => Ok(a == e),
-            (ConditionValue::String(a), ConditionValue::String(e), ConditionOperator::Ne) => Ok(a != e),
-            (ConditionValue::String(_a), ConditionValue::String(_e), ConditionOperator::In) => Ok(false), // handled by array comparison
-            (ConditionValue::String(a), ConditionValue::Array(arr), ConditionOperator::In) => Ok(arr.iter().any(|v| matches!(v, ConditionValue::String(s) if s == a))),
-            (ConditionValue::String(a), ConditionValue::Array(arr), ConditionOperator::NotIn) => Ok(!arr.iter().any(|v| matches!(v, ConditionValue::String(s) if s == a))),
-            (ConditionValue::Object(a), ConditionValue::Object(e), ConditionOperator::Eq) => Ok(a == e),
+            (ConditionValue::Integer(a), ConditionValue::Float(e), op) => {
+                Ok(op.compare(*a as f64, *e))
+            }
+            (ConditionValue::Float(a), ConditionValue::Integer(e), op) => {
+                Ok(op.compare(*a, *e as f64))
+            }
+            (ConditionValue::String(a), ConditionValue::String(e), ConditionOperator::Eq) => {
+                Ok(a == e)
+            }
+            (ConditionValue::String(a), ConditionValue::String(e), ConditionOperator::Ne) => {
+                Ok(a != e)
+            }
+            (ConditionValue::String(_a), ConditionValue::String(_e), ConditionOperator::In) => {
+                Ok(false)
+            } // handled by array comparison
+            (ConditionValue::String(a), ConditionValue::Array(arr), ConditionOperator::In) => {
+                Ok(arr
+                    .iter()
+                    .any(|v| matches!(v, ConditionValue::String(s) if s == a)))
+            }
+            (ConditionValue::String(a), ConditionValue::Array(arr), ConditionOperator::NotIn) => {
+                Ok(!arr
+                    .iter()
+                    .any(|v| matches!(v, ConditionValue::String(s) if s == a)))
+            }
+            (ConditionValue::Object(a), ConditionValue::Object(e), ConditionOperator::Eq) => {
+                Ok(a == e)
+            }
             _ => Ok(false),
         }
     }
@@ -280,7 +339,10 @@ impl Default for RuleEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Condition, ConditionField, ConditionOperator, ConditionValue, Action, InventoryAction, Rule, RuleDomain, RuleScope};
+    use crate::{
+        Action, Condition, ConditionField, ConditionOperator, ConditionValue, InventoryAction,
+        Rule, RuleDomain, RuleScope,
+    };
     use chrono::Utc;
     use std::collections::BTreeMap;
     use uuid::Uuid;
@@ -294,7 +356,9 @@ mod tests {
 
         let conditions = vec![
             Condition::new(
-                ConditionField::Cabin { value: "Y".to_string() },
+                ConditionField::Cabin {
+                    value: "Y".to_string(),
+                },
                 ConditionOperator::Eq,
                 ConditionValue::String("Y".to_string()),
             ),
@@ -329,7 +393,13 @@ mod tests {
 
         let departure = Utc::now() + chrono::Duration::days(10);
         let context = EvaluationContext::new(Utc::now())
-            .with_flight(Uuid::new_v4(), "AX100".to_string(), departure, "DEN".to_string(), "LAX".to_string())
+            .with_flight(
+                Uuid::new_v4(),
+                "AX100".to_string(),
+                departure,
+                "DEN".to_string(),
+                "LAX".to_string(),
+            )
             .with_cabin("Y".to_string());
 
         let result = evaluator.evaluate(&rule, &context).unwrap();
@@ -340,18 +410,16 @@ mod tests {
     #[test]
     fn evaluates_pricing_discount_rule() {
         let evaluator = RuleEvaluator::new();
-        let conditions = vec![
-            Condition::new(
-                ConditionField::AdvancePurchase {
-                    ap: AdvancePurchase {
-                        operator: ConditionOperator::Gt,
-                        days: 30,
-                    },
+        let conditions = vec![Condition::new(
+            ConditionField::AdvancePurchase {
+                ap: AdvancePurchase {
+                    operator: ConditionOperator::Gt,
+                    days: 30,
                 },
-                ConditionOperator::Gt,
-                ConditionValue::Integer(30),
-            ),
-        ];
+            },
+            ConditionOperator::Gt,
+            ConditionValue::Integer(30),
+        )];
 
         let actions = vec![Action::ApplyDiscount(PricingAction::discount(
             Some("ECON-FLEX".to_string()),
@@ -372,8 +440,18 @@ mod tests {
 
         let departure = Utc::now() + chrono::Duration::days(45);
         let context = EvaluationContext::new(Utc::now())
-            .with_flight(Uuid::new_v4(), "AX100".to_string(), departure, "DEN".to_string(), "LAX".to_string())
-            .with_product("ECON-FLEX".to_string(), AttributeCombination::default(), 299.00);
+            .with_flight(
+                Uuid::new_v4(),
+                "AX100".to_string(),
+                departure,
+                "DEN".to_string(),
+                "LAX".to_string(),
+            )
+            .with_product(
+                "ECON-FLEX".to_string(),
+                AttributeCombination::default(),
+                299.00,
+            );
 
         let result = evaluator.evaluate(&rule, &context).unwrap();
         assert!(result.matched);
