@@ -1,0 +1,29 @@
+[package]
+name = "gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+sqlx.workspace = true
+redis.workspace = true
+async-trait.workspace = true
+jsonwebtoken = "9"
+jwks = { version = "0.8", features = ["http"] }
+axum-extra = { version = "0.9", features = ["cookie-private"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+metrics = "0.21"
+metrics-exporter-prometheus = "0.13"
+utoipa = { version = "4", features = ["axum_extras"] }
+utoipa-swagger-ui = "5"
+tower_governor = { version = "0.8", features = ["axum"] }
+governor = { version = "0.6", features = ["std"] }
