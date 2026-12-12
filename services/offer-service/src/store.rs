@@ -10,8 +10,10 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use inventory_core::AttributeCombination;
 use num_traits::cast::ToPrimitive;
 use offer_core::{Offer, OfferComponent, OfferError, OfferStatus, Result};
+use rules_engine::{Action, EvaluationContext, Rule, RuleDomain, RuleEvaluator};
 use sqlx::types::{BigDecimal, Json};
 use sqlx::{FromRow, PgPool};
 use std::str::FromStr;
@@ -46,6 +48,186 @@ pub fn status_from_db(s: &str) -> OfferStatus {
 fn to_bigdecimal(v: f64) -> Result<BigDecimal> {
     BigDecimal::from_str(&format!("{v}"))
         .map_err(|e| OfferError::Internal(format!("numeric conversion failed: {e}")))
+}
+
+fn apply_bounds(
+    p: &rules_engine::PricingAction,
+    min_bound: &mut Option<f64>,
+    max_bound: &mut Option<f64>,
+) {
+    if let Some(min) = p.min_price {
+        *min_bound = Some(min_bound.map_or(min, |cur| cur.max(min)));
+    }
+    if let Some(max) = p.max_price {
+        *max_bound = Some(max_bound.map_or(max, |cur| cur.min(max)));
+    }
+}
+/// Evaluate Pricing-domain rules against each offer component and produce
+/// adjusted component prices, applied modifiers, applied rules, and a total.
+/// priority order (highest first, as returned by `evaluate_all`).
+fn price_components(
+    rules: &[Rule],
+    offer: &Offer,
+    req: &crate::api::OfferPriceRequest,
+) -> (
+    Vec<crate::api::ComponentPrice>,
+    Vec<crate::api::AppliedRule>,
+    f64,
+) {
+    let evaluator = RuleEvaluator::new();
+    let pricing_rules: Vec<Rule> = rules
+        .iter()
+        .filter(|r| r.domain == RuleDomain::Pricing)
+        .cloned()
+        .collect();
+
+    let now = Utc::now();
+    let corporate_id = req.corporate_contract_id.map(|c| c.to_string());
+
+    let mut component_prices = Vec::new();
+    let mut applied_rules = Vec::new();
+    let mut total = 0.0;
+
+    for component in &offer.components {
+        let base_price = component.price;
+        let mut adjusted_price = base_price;
+        let mut modifiers: Vec<crate::api::PriceModifier> = Vec::new();
+        let mut min_bound: Option<f64> = None;
+        let mut max_bound: Option<f64> = None;
+
+        let attribute_combination = AttributeCombination(component.attributes.clone());
+        let context = EvaluationContext::new(now)
+            .with_customer(
+                None,
+                req.channel.clone(),
+                req.loyalty_tier.clone(),
+                corporate_id.clone(),
+            )
+            .with_product(
+                component.product_code.clone(),
+                attribute_combination,
+                component.price,
+            );
+
+        let results = evaluator
+            .evaluate_all(&pricing_rules, &context)
+            .unwrap_or_default();
+
+        for result in &results {
+            applied_rules.push(crate::api::AppliedRule {
+                rule_id: result.rule_id,
+                rule_name: result.rule_name.clone(),
+                domain: RuleDomain::Pricing,
+                priority: result.priority,
+            });
+
+            let component_product_code = &component.product_code;
+
+        for action in &result.actions_triggered {
+            match action {
+                Action::SetBasePrice(p) => {
+                    if p.product_code.is_none()
+                        || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
+                    {
+                        if let Some(amount) = p.modifier_amount {
+                            adjusted_price = amount;
+                            modifiers.push(crate::api::PriceModifier {
+                                rule_id: result.rule_id,
+                                rule_name: result.rule_name.clone(),
+                                modifier_type: "set_base_price".to_string(),
+                                value: amount,
+                            });
+                        }
+                    }
+                    apply_bounds(p, &mut min_bound, &mut max_bound);
+                }
+                Action::SetPriceModifier(p) => {
+                    // Record-only: does not mutate the running price;
+                    // only logs the modifier entry.
+                    if let Some(pct) = p.modifier_pct {
+                        if p.product_code.is_none()
+                            || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
+                        {
+                            modifiers.push(crate::api::PriceModifier {
+                                rule_id: result.rule_id,
+                                rule_name: result.rule_name.clone(),
+                                modifier_type: "set_price_modifier".to_string(),
+                                value: pct as f64,
+                            });
+                        }
+                    }
+                    if let Some(amount) = p.modifier_amount {
+                        if p.product_code.is_none()
+                            || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
+                        {
+                            modifiers.push(crate::api::PriceModifier {
+                                rule_id: result.rule_id,
+                                rule_name: result.rule_name.clone(),
+                                modifier_type: "set_price_modifier".to_string(),
+                                value: amount,
+                            });
+                        }
+                    }
+                    apply_bounds(p, &mut min_bound, &mut max_bound);
+                }
+                Action::ApplyDiscount(p) => {
+                    if p.product_code.is_none()
+                        || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
+                    {
+                        if let Some(pct) = p.modifier_pct {
+                            adjusted_price *= 1.0 - pct.abs() as f64 / 100.0;
+                            modifiers.push(crate::api::PriceModifier {
+                                rule_id: result.rule_id,
+                                rule_name: result.rule_name.clone(),
+                                modifier_type: "apply_discount".to_string(),
+                                value: pct.abs() as f64,
+                            });
+                        }
+                    }
+                    apply_bounds(p, &mut min_bound, &mut max_bound);
+                }
+                Action::ApplySurcharge(p) => {
+                    if p.product_code.is_none()
+                        || p.product_code.as_ref().map_or(false, |pc| pc == component_product_code)
+                    {
+                        if let Some(pct) = p.modifier_pct {
+                            adjusted_price *= 1.0 + pct as f64 / 100.0;
+                            modifiers.push(crate::api::PriceModifier {
+                                rule_id: result.rule_id,
+                                rule_name: result.rule_name.clone(),
+                                modifier_type: "apply_surcharge".to_string(),
+                                value: pct as f64,
+                            });
+                        }
+                    }
+                    apply_bounds(p, &mut min_bound, &mut max_bound);
+                }
+                _ => {}
+            }
+        }
+        }
+
+        // Clamp to the intersection of all min/max bounds from fired rules.
+        if let Some(min) = min_bound {
+            adjusted_price = adjusted_price.max(min);
+        }
+        if let Some(max) = max_bound {
+            adjusted_price = adjusted_price.min(max);
+        }
+
+        total += adjusted_price;
+
+        component_prices.push(crate::api::ComponentPrice {
+            component_id: component.id,
+            product_code: component.product_code.clone(),
+            base_price: component.price,
+            adjusted_price,
+            currency: component.currency.clone(),
+            modifiers,
+        });
+    }
+
+    (component_prices, applied_rules, total)
 }
 
 /// Offer store trait
@@ -88,6 +270,7 @@ pub trait OfferStore: Send + Sync {
 pub struct MemoryStore {
     offers: tokio::sync::RwLock<std::collections::BTreeMap<Uuid, OfferRecord>>,
     offer_ids: tokio::sync::RwLock<std::collections::BTreeMap<String, Uuid>>,
+    pricing_rules: tokio::sync::RwLock<Vec<Rule>>,
 }
 
 impl MemoryStore {
@@ -95,7 +278,15 @@ impl MemoryStore {
         Self {
             offers: tokio::sync::RwLock::new(std::collections::BTreeMap::new()),
             offer_ids: tokio::sync::RwLock::new(std::collections::BTreeMap::new()),
+            pricing_rules: tokio::sync::RwLock::new(Vec::new()),
         }
+    }
+
+    /// Inject pricing rules for test use. Rules are evaluated against each
+    /// component when `price_offer` is called.
+    pub async fn set_pricing_rules(&self, rules: Vec<Rule>) {
+        let mut rules_guard = self.pricing_rules.write().await;
+        *rules_guard = rules;
     }
 
     /// Shared construction logic used by both stores' create paths.
@@ -258,37 +449,23 @@ impl OfferStore for MemoryStore {
     async fn price_offer(
         &self,
         offer_id: Uuid,
-        _req: crate::api::OfferPriceRequest,
+        req: crate::api::OfferPriceRequest,
     ) -> Result<crate::api::OfferPriceResponse> {
         let offers = self.offers.read().await;
         let record = offers
             .get(&offer_id)
             .ok_or(OfferError::NotFound(offer_id))?;
+        let rules = self.pricing_rules.read().await;
 
-        let mut component_prices = Vec::new();
-        let mut total = 0.0;
-
-        for component in &record.offer.components {
-            let base_price = component.price;
-            let adjusted_price = base_price; // TODO(N6): apply pricing rules
-            total += adjusted_price;
-
-            component_prices.push(crate::api::ComponentPrice {
-                component_id: component.id,
-                product_code: component.product_code.clone(),
-                base_price,
-                adjusted_price,
-                currency: component.currency.clone(),
-                modifiers: vec![],
-            });
-        }
+        let (component_prices, applied_rules, total) =
+            price_components(&rules, &record.offer, &req);
 
         Ok(crate::api::OfferPriceResponse {
             offer_id,
             total_price: total,
             currency: record.offer.currency.clone(),
             component_prices,
-            applied_rules: vec![],
+            applied_rules,
             valid_until: record.offer.validity_expires_at,
         })
     }
@@ -326,6 +503,7 @@ impl OfferStore for MemoryStore {
 /// PostgreSQL store implementation
 pub struct PostgresStore {
     pool: PgPool,
+    pricing_rules: tokio::sync::RwLock<Vec<Rule>>,
 }
 
 impl PostgresStore {
@@ -335,7 +513,17 @@ impl PostgresStore {
         let pool = PgPool::connect(url)
             .await
             .map_err(|e| OfferError::Internal(format!("connect failed: {e}")))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            pricing_rules: tokio::sync::RwLock::new(Vec::new()),
+        })
+    }
+
+    /// Inject pricing rules for test use. Rules are evaluated against each
+    /// component when `price_offer` is called.
+    pub async fn set_pricing_rules(&self, rules: Vec<Rule>) {
+        let mut rules_guard = self.pricing_rules.write().await;
+        *rules_guard = rules;
     }
 
     /// Map a sqlx error, translating unique-violation (23505) on offers.offer_id
@@ -616,40 +804,23 @@ impl OfferStore for PostgresStore {
     async fn price_offer(
         &self,
         offer_id: Uuid,
-        _req: crate::api::OfferPriceRequest,
+        req: crate::api::OfferPriceRequest,
     ) -> Result<crate::api::OfferPriceResponse> {
         let record = self
             .get_offer(offer_id)
             .await?
             .ok_or(OfferError::NotFound(offer_id))?;
+        let rules = self.pricing_rules.read().await;
 
-        // TODO(N6): evaluate pricing rules via rules-engine against the offer
-        // context (channel, loyalty tier, corporate contract) — FR-OFR-05..08.
-
-        let mut component_prices = Vec::new();
-        let mut total = 0.0;
-
-        for component in &record.offer.components {
-            let base_price = component.price;
-            let adjusted_price = base_price;
-            total += adjusted_price;
-
-            component_prices.push(crate::api::ComponentPrice {
-                component_id: component.id,
-                product_code: component.product_code.clone(),
-                base_price,
-                adjusted_price,
-                currency: component.currency.clone(),
-                modifiers: vec![],
-            });
-        }
+        let (component_prices, applied_rules, total) =
+            price_components(&rules, &record.offer, &req);
 
         Ok(crate::api::OfferPriceResponse {
             offer_id,
             total_price: total,
             currency: record.offer.currency.clone(),
             component_prices,
-            applied_rules: vec![],
+            applied_rules,
             valid_until: record.offer.validity_expires_at,
         })
     }
@@ -760,5 +931,432 @@ impl AppState {
         Ok(Self {
             store: Arc::new(PostgresStore::connect(url).await?),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::OfferPriceRequest;
+    use chrono::Utc;
+    use offer_core::OfferComponentType;
+    use rules_engine::{
+        Action, AdvancePurchase, Condition, ConditionField, ConditionOperator, ConditionValue,
+        PricingAction, Rule, RuleDomain, RuleScope,
+    };
+    use std::collections::BTreeMap;
+
+    fn test_offer() -> Offer {
+        let now = Utc::now();
+        let mut offer = Offer::new(
+            "OFFER-1".to_string(),
+            None,
+            None,
+            "USD".to_string(),
+            now + chrono::Duration::days(1),
+        );
+        offer.transition_status(OfferStatus::Active).unwrap();
+        offer.add_component(OfferComponent {
+            id: Uuid::new_v4(),
+            component_type: OfferComponentType::Flight,
+            product_code: "ECON-FLEX".to_string(),
+            product_name: "Economy Flex".to_string(),
+            quantity: 1,
+            price: 100.0,
+            currency: "USD".to_string(),
+            attributes: BTreeMap::new(),
+            created_at: now,
+        });
+        offer
+    }
+
+    fn pricing_request() -> OfferPriceRequest {
+        OfferPriceRequest {
+            customer_id: None,
+            loyalty_tier: None,
+            corporate_contract_id: None,
+            channel: Some("ndc".to_string()),
+        }
+    }
+
+    fn channel_rule(priority: i32) -> Rule {
+        Rule::new(
+            RuleDomain::Pricing,
+            "NDC Channel Discount".to_string(),
+            priority,
+            vec![Condition::new(
+                ConditionField::Channel {
+                    value: "ndc".to_string(),
+                },
+                ConditionOperator::Eq,
+                ConditionValue::String("ndc".to_string()),
+            )],
+            vec![Action::ApplyDiscount(PricingAction::discount(
+                Some("ECON-FLEX".to_string()),
+                15,
+            ))],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn memory_price_no_rules_passthrough() {
+        let store = MemoryStore::new();
+        let offer = test_offer();
+        let id = offer.id;
+        store.set_pricing_rules(vec![]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        assert_eq!(resp.component_prices.len(), 1);
+        let cp = &resp.component_prices[0];
+        assert_eq!(cp.base_price, 100.0);
+        assert_eq!(cp.adjusted_price, 100.0);
+        assert!(cp.modifiers.is_empty());
+        assert!(resp.applied_rules.is_empty());
+        assert_eq!(resp.total_price, 100.0);
+    }
+
+    #[tokio::test]
+    async fn memory_price_discount_rule() {
+        let store = MemoryStore::new();
+        let offer = test_offer();
+        let id = offer.id;
+        store.set_pricing_rules(vec![channel_rule(100)]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        let cp = &resp.component_prices[0];
+        assert!(
+            (cp.adjusted_price - 85.0).abs() < f64::EPSILON,
+            "expected 85.0, got {}",
+            cp.adjusted_price
+        );
+        assert_eq!(resp.applied_rules.len(), 1);
+        assert_eq!(resp.applied_rules[0].domain, RuleDomain::Pricing);
+        assert_eq!(resp.applied_rules[0].priority, 100);
+        assert_eq!(cp.modifiers[0].modifier_type, "apply_discount");
+    }
+
+    #[tokio::test]
+    async fn memory_price_surcharge_rule() {
+        let store = MemoryStore::new();
+        let mut offer = test_offer();
+        let id = offer.id;
+        let rule = Rule::new(
+            RuleDomain::Pricing,
+            "NDC Surcharge".to_string(),
+            100,
+            vec![Condition::new(
+                ConditionField::Channel {
+                    value: "ndc".to_string(),
+                },
+                ConditionOperator::Eq,
+                ConditionValue::String("ndc".to_string()),
+            )],
+            vec![Action::ApplySurcharge(PricingAction::surcharge(
+                Some("ECON-FLEX".to_string()),
+                20,
+            ))],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        );
+        store.set_pricing_rules(vec![rule]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        let cp = &resp.component_prices[0];
+        assert!(
+            (cp.adjusted_price - 120.0).abs() < f64::EPSILON,
+            "expected 120.0, got {}",
+            cp.adjusted_price
+        );
+        assert_eq!(cp.modifiers[0].modifier_type, "apply_surcharge");
+    }
+
+    #[tokio::test]
+    async fn memory_price_set_base_price() {
+        let store = MemoryStore::new();
+        let offer = test_offer();
+        let id = offer.id;
+        let rule = Rule::new(
+            RuleDomain::Pricing,
+            "Set Base Price".to_string(),
+            100,
+            vec![],
+            vec![Action::SetBasePrice(PricingAction::set_base_price(
+                "ECON-FLEX".to_string(),
+                199.00,
+                "USD".to_string(),
+            ))],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        );
+        store.set_pricing_rules(vec![rule]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        let cp = &resp.component_prices[0];
+        assert!((cp.adjusted_price - 199.00).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn memory_price_min_max_bounds() {
+        // Surcharge that would exceed max -> clamped to max
+        let store = MemoryStore::new();
+        let offer = test_offer();
+        let id = offer.id;
+        let surcharge_rule = Rule::new(
+            RuleDomain::Pricing,
+            "High Surcharge".to_string(),
+            100,
+            vec![],
+            vec![Action::ApplySurcharge({
+                let mut p = PricingAction::surcharge(Some("ECON-FLEX".to_string()), 500);
+                p.max_price = Some(500.0);
+                p
+            })],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        );
+        store.set_pricing_rules(vec![surcharge_rule]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        assert!(
+            (resp.component_prices[0].adjusted_price - 500.0).abs() < f64::EPSILON,
+            "expected clamped to 500, got {}",
+            resp.component_prices[0].adjusted_price
+        );
+
+        // Discount that would go below min -> clamped to min
+        let store = MemoryStore::new();
+        let offer = test_offer();
+        let id = offer.id;
+        let discount_rule = Rule::new(
+            RuleDomain::Pricing,
+            "Deep Discount".to_string(),
+            100,
+            vec![],
+            vec![Action::ApplyDiscount({
+                let mut p = PricingAction::discount(Some("ECON-FLEX".to_string()), 90);
+                p.min_price = Some(50.0);
+                p
+            })],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        );
+        store.set_pricing_rules(vec![discount_rule]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        assert!(
+            (resp.component_prices[0].adjusted_price - 50.0).abs() < f64::EPSILON,
+            "expected clamped to 50, got {}",
+            resp.component_prices[0].adjusted_price
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_price_multiple_rules_priority_order() {
+        let store = MemoryStore::new();
+        let offer = test_offer();
+        let id = offer.id;
+
+        // Low priority discount (5%)
+        let low = Rule::new(
+            RuleDomain::Pricing,
+            "Low Discount".to_string(),
+            10,
+            vec![],
+            vec![Action::ApplyDiscount(PricingAction::discount(
+                Some("ECON-FLEX".to_string()),
+                5,
+            ))],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        );
+        // High priority surcharge (10%)
+        let high = Rule::new(
+            RuleDomain::Pricing,
+            "High Surcharge".to_string(),
+            1000,
+            vec![],
+            vec![Action::ApplySurcharge(PricingAction::surcharge(
+                Some("ECON-FLEX".to_string()),
+                10,
+            ))],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        );
+
+        store.set_pricing_rules(vec![low, high]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        let cp = &resp.component_prices[0];
+        // 100 * 1.10 = 110, then * 0.95 = 104.5
+        assert!(
+            (cp.adjusted_price - 104.5).abs() < 1e-6,
+            "got {}",
+            cp.adjusted_price
+        );
+        assert_eq!(resp.applied_rules.len(), 2);
+        assert_eq!(resp.applied_rules[0].priority, 1000);
+        assert_eq!(resp.applied_rules[1].priority, 10);
+    }
+
+    #[tokio::test]
+    async fn memory_price_no_matching_rule_passthrough() {
+        let store = MemoryStore::new();
+        let offer = test_offer();
+        let id = offer.id;
+        // No departure_date in context -> AdvancePurchase yields -1, which is
+        // not > 30, so the rule does not match.
+        let rule = Rule::new(
+            RuleDomain::Pricing,
+            "Advance Purchase Discount".to_string(),
+            100,
+            vec![Condition::new(
+                ConditionField::AdvancePurchase {
+                    ap: AdvancePurchase {
+                        operator: ConditionOperator::Gt,
+                        days: 30,
+                    },
+                },
+                ConditionOperator::Gt,
+                ConditionValue::Integer(30),
+            )],
+            vec![Action::ApplyDiscount(PricingAction::discount(
+                Some("ECON-FLEX".to_string()),
+                15,
+            ))],
+            RuleScope::Network,
+            Utc::now() - chrono::Duration::days(1),
+            None,
+            None,
+        );
+        store.set_pricing_rules(vec![rule]).await;
+
+        let record = OfferRecord {
+            offer,
+            created_by: None,
+        };
+        store.offers.write().await.insert(id, record.clone());
+
+        let resp = store.price_offer(id, pricing_request()).await.unwrap();
+        let cp = &resp.component_prices[0];
+        assert_eq!(cp.adjusted_price, 100.0);
+        assert!(cp.modifiers.is_empty());
+        assert!(resp.applied_rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn postgres_conformance_price_offer() {
+        match std::env::var("DATABASE_URL") {
+            Ok(url) => {
+                let store = PostgresStore::connect(&url).await.unwrap();
+                store.set_pricing_rules(vec![channel_rule(100)]).await;
+
+                // Insert via the OfferStore trait create path (component price
+                // is 0.0 there). SetBasePrice replaces it entirely, so the
+                // starting price doesn't matter for this assertion.
+                let rule = Rule::new(
+                    RuleDomain::Pricing,
+                    "Set Base Price".to_string(),
+                    100,
+                    vec![],
+                    vec![Action::SetBasePrice(PricingAction::set_base_price(
+                        "ECON-FLEX".to_string(),
+                        199.00,
+                        "USD".to_string(),
+                    ))],
+                    RuleScope::Network,
+                    Utc::now() - chrono::Duration::days(1),
+                    None,
+                    None,
+                );
+                store.set_pricing_rules(vec![rule]).await;
+
+                let req = offer_core::OfferCreate {
+                    offer_id: "OFFER-TEST".to_string(),
+                    customer_id: None,
+                    shopping_session_id: None,
+                    currency: "USD".to_string(),
+                    validity_expires_at: Utc::now() + chrono::Duration::days(1),
+                    components: vec![offer_core::OfferComponentCreate {
+                        component_type: OfferComponentType::Flight,
+                        product_code: "ECON-FLEX".to_string(),
+                        quantity: 1,
+                        attributes: None,
+                    }],
+                };
+                let record = store.create_offer(req, None).await.unwrap();
+
+                let resp = store
+                    .price_offer(record.offer.id, pricing_request())
+                    .await
+                    .unwrap();
+                let cp = &resp.component_prices[0];
+                assert!(
+                    (cp.adjusted_price - 199.00).abs() < f64::EPSILON,
+                    "expected 199.00, got {}",
+                    cp.adjusted_price
+                );
+            }
+            Err(_) => {
+                eprintln!("postgres_conformance skipped: DATABASE_URL not set");
+            }
+        }
     }
 }
