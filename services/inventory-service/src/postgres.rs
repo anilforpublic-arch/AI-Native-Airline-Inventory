@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use sqlx::types::Json;
 use sqlx::{FromRow, PgPool};
 use std::collections::{BTreeMap, HashMap};
@@ -17,6 +17,10 @@ use crate::flights::{
 use crate::forecasts::{
     earliest_as_of, generate_baseline_forecasts, ForecastData, ForecastListQuery, ForecastPage,
     OdForecastData, OdForecastListQuery, OdForecastPage, OdPairData, MODEL_VERSION,
+};
+use crate::recommendations::{
+    AIRecommendation, AIRecommendationPage, GuardrailCheck, RecommendationListQuery,
+    RecommendationRequest, RecommendationStatus,
 };
 use crate::store::{
     default_guardrails, demo_bucket_specs, demo_cabin_totals, demo_flight_seeds, seed_record_id,
@@ -1756,6 +1760,852 @@ impl InventoryStore for PostgresStore {
         self.guardrails_get().await
     }
 
+    // -- AI Recommendations implementation ------------------------------------
+
+    async fn submit_recommendation(
+        &self,
+        req: RecommendationRequest,
+    ) -> Result<AIRecommendation, StoreError> {
+        if req.delta == 0 {
+            return Err(StoreError::Invalid("delta must be non-zero".to_string()));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.expire_due_tx(&mut tx, Utc::now()).await?;
+
+        // Validate flight exists
+        let flight_row: Option<FlightRow> = sqlx::query_as(&format!(
+            "SELECT {FLIGHT_COLUMNS} FROM flights WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(req.flight_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if flight_row.is_none() {
+            return Err(StoreError::FlightNotFound(req.flight_id));
+        }
+
+        // Validate cabin and record_id
+        let record_row: Option<RecordRow> = sqlx::query_as(
+            "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+             FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND id = $3 AND record_type = 'bucket' FOR UPDATE"
+        )
+        .bind(req.flight_id)
+        .bind(&req.cabin)
+        .bind(req.record_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let record_row = record_row.ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "unknown bucket record {} for flight {} cabin {}",
+                req.record_id, req.flight_id, req.cabin
+            ))
+        })?;
+
+        // Get guardrails
+        let guardrails = self.guardrails_get().await?;
+        let now = Utc::now();
+
+        // Find recent auto_applied for rate limit
+        let recent_auto_applied: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT applied_at FROM ai_recommendations
+             WHERE status = 'auto_applied'
+               AND (scope->>'flight_id')::uuid = $1
+             ORDER BY applied_at DESC LIMIT 1",
+        )
+        .bind(req.flight_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // Resolve config for circuit breaker scope
+        let resolved = crate::recommendations::resolve_guardrail_config(
+            &guardrails,
+            req.flight_id,
+            &req.cabin,
+            req.record_id,
+        );
+
+        // Count trailing hour auto_applied for circuit breaker
+        let trailing_hour_cutoff = now - Duration::hours(1);
+        let scope_condition = match resolved.scope_type.as_str() {
+            "network" => "TRUE".to_string(),
+            "flight" => format!(
+                "(scope->>'flight_id')::uuid = '{}'",
+                resolved.scope_ref.unwrap()
+            ),
+            "cabin" => format!("scope->>'cabin' = '{}'", req.cabin),
+            "bucket" => format!(
+                "(scope->>'record_id')::uuid = '{}'",
+                resolved.scope_ref.unwrap()
+            ),
+            _ => "FALSE".to_string(),
+        };
+        let trailing_hour_auto_applied_count: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM ai_recommendations
+             WHERE status = 'auto_applied'
+               AND applied_at > $1
+               AND {}",
+            scope_condition
+        ))
+        .bind(trailing_hour_cutoff)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // Load world for evaluation
+        let (world, _snapshot) = self.load_world(&mut tx, &[req.flight_id]).await?;
+
+        let eval = crate::recommendations::evaluate_all_controls(
+            &guardrails,
+            req.flight_id,
+            &req.cabin,
+            req.record_id,
+            req.delta,
+            recent_auto_applied,
+            trailing_hour_auto_applied_count as u32,
+            now,
+            &world,
+        )?;
+
+        let scope = crate::recommendations::build_scope(req.flight_id, &req.cabin, req.record_id);
+        let proposed_change =
+            crate::recommendations::build_proposed_change(req.record_id, req.delta);
+        let before_state = crate::recommendations::build_before_state(
+            &eval.bucket_snapshot,
+            req.flight_id,
+            &req.cabin,
+        );
+
+        let status = if eval.floor_failed {
+            RecommendationStatus::Rejected
+        } else if eval.any_other_failed {
+            RecommendationStatus::Pending
+        } else {
+            RecommendationStatus::AutoApplied
+        };
+
+        let mut after_state = serde_json::json!({});
+        let mut applied_at = None;
+
+        if status == RecommendationStatus::AutoApplied {
+            // Apply capacity change in same transaction
+            let new_pool_capacity =
+                (eval.bucket_snapshot.pool_capacity as i64 - req.delta as i64) as i32;
+            let result = sqlx::query(
+                "UPDATE inventory_records
+                 SET total_capacity = $2,
+                     available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                     version = version + 1,
+                     last_updated = now()
+                 WHERE flight_id = $1 AND cabin = $3 AND record_type = 'pool'",
+            )
+            .bind(req.flight_id)
+            .bind(new_pool_capacity)
+            .bind(&req.cabin)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if result.rows_affected() != 1 {
+                return Err(StoreError::Internal(format!(
+                    "expected exactly one pool record for flight {} cabin {}",
+                    req.flight_id, req.cabin
+                )));
+            }
+
+            let new_bucket_capacity =
+                (eval.bucket_snapshot.bucket_capacity as i64 + req.delta as i64) as i32;
+            let result = sqlx::query(
+                "UPDATE inventory_records
+                 SET total_capacity = $2,
+                     available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                     version = version + 1,
+                     last_updated = now()
+                 WHERE id = $1",
+            )
+            .bind(req.record_id)
+            .bind(new_bucket_capacity)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if result.rows_affected() != 1 {
+                return Err(StoreError::Internal(format!(
+                    "expected exactly one bucket record {}",
+                    req.record_id
+                )));
+            }
+
+            // Get updated committed for after_state
+            let bucket_row: RecordRow = sqlx::query_as(
+                "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+                 FROM inventory_records WHERE id = $1"
+            )
+            .bind(req.record_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+            let pool_row: RecordRow = sqlx::query_as(
+                "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+                 FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND record_type = 'pool'"
+            )
+            .bind(req.flight_id)
+            .bind(&req.cabin)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+            let bucket_committed =
+                bucket_row.blocked_seats + bucket_row.hold_seats + bucket_row.confirmed_seats;
+            let pool_committed =
+                pool_row.blocked_seats + pool_row.hold_seats + pool_row.confirmed_seats;
+
+            after_state = crate::recommendations::build_after_state(
+                new_bucket_capacity as u32,
+                new_pool_capacity as u32,
+                bucket_committed as u32,
+                pool_committed as u32,
+                &eval.bucket_snapshot,
+                req.flight_id,
+                &req.cabin,
+            );
+            applied_at = Some(now);
+        }
+
+        let recommendation = AIRecommendation {
+            id: Uuid::new_v4(),
+            scope,
+            proposed_change,
+            before_state,
+            after_state,
+            status,
+            guardrail_checks: eval.checks,
+            model_version: req.model_version,
+            created_at: now,
+            updated_at: now,
+            applied_at,
+            applied_by: None,
+        };
+
+        // Insert recommendation
+        sqlx::query(
+            "INSERT INTO ai_recommendations (id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+        )
+        .bind(recommendation.id)
+        .bind(Json(recommendation.scope.clone()))
+        .bind(Json(recommendation.proposed_change.clone()))
+        .bind(Json(recommendation.before_state.clone()))
+        .bind(Json(recommendation.after_state.clone()))
+        .bind(recommendation.status.as_str())
+        .bind(Json(serde_json::to_value(&recommendation.guardrail_checks).unwrap()))
+        .bind(&recommendation.model_version)
+        .bind(recommendation.created_at)
+        .bind(recommendation.updated_at)
+        .bind(recommendation.applied_at)
+        .bind(recommendation.applied_by)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        Ok(recommendation)
+    }
+
+    async fn list_recommendations(
+        &self,
+        query: &RecommendationListQuery,
+    ) -> Result<AIRecommendationPage, StoreError> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 200);
+        let offset: i64 = match query.cursor.as_deref() {
+            Some(cursor) => cursor.parse().map_err(|_| {
+                StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset"))
+            })?,
+            None => 0,
+        };
+        if offset < 0 {
+            return Err(StoreError::Invalid(
+                "cursor must be a non-negative offset".to_string(),
+            ));
+        }
+
+        let status_filter = query.status.map(|s| s.as_str().to_string());
+
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+
+        let rows: Vec<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations
+             WHERE ($1::text IS NULL OR status = $1)
+             ORDER BY created_at DESC, id DESC
+             OFFSET $2 LIMIT $3"
+        )
+        .bind(status_filter)
+        .bind(offset)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut items: Vec<AIRecommendation> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let status = match row.status.as_str() {
+                    "pending" => RecommendationStatus::Pending,
+                    "auto_applied" => RecommendationStatus::AutoApplied,
+                    "approved" => RecommendationStatus::Approved,
+                    "rejected" => RecommendationStatus::Rejected,
+                    "rolled_back" => RecommendationStatus::RolledBack,
+                    _ => return None,
+                };
+                let checks: Vec<GuardrailCheck> =
+                    serde_json::from_value(row.guardrail_checks.0).unwrap_or_default();
+                Some(AIRecommendation {
+                    id: row.id,
+                    scope: row.scope.0,
+                    proposed_change: row.proposed_change.0,
+                    before_state: row.before_state.0,
+                    after_state: row.after_state.0,
+                    status,
+                    guardrail_checks: checks,
+                    model_version: row.model_version,
+                    created_at: row.created_at,
+                    updated_at: row.updated_at,
+                    applied_at: row.applied_at,
+                    applied_by: row.applied_by,
+                })
+            })
+            .collect();
+
+        let has_more = items.len() > limit as usize;
+        let next_cursor = if has_more {
+            Some((offset + limit).to_string())
+        } else {
+            None
+        };
+        items.truncate(limit as usize);
+
+        Ok(AIRecommendationPage { items, next_cursor })
+    }
+
+    async fn approve_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // Lock the recommendation row
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+        let rec_row: Option<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations WHERE id = $1 FOR UPDATE"
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut rec_row = rec_row.ok_or(StoreError::RecommendationNotFound(id))?;
+
+        let status = match rec_row.status.as_str() {
+            "pending" => RecommendationStatus::Pending,
+            "auto_applied" => RecommendationStatus::AutoApplied,
+            "approved" => RecommendationStatus::Approved,
+            "rejected" => RecommendationStatus::Rejected,
+            "rolled_back" => RecommendationStatus::RolledBack,
+            _ => {
+                return Err(StoreError::Internal(
+                    "invalid recommendation status".to_string(),
+                ))
+            }
+        };
+
+        if status != RecommendationStatus::Pending {
+            return Err(StoreError::Conflict(
+                "only pending recommendations can be approved".to_string(),
+            ));
+        }
+
+        // Extract details
+        let flight_id = rec_row
+            .scope
+            .0
+            .get("flight_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid scope flight_id".to_string()))?;
+        let cabin = rec_row
+            .scope
+            .0
+            .get("cabin")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StoreError::Invalid("invalid scope cabin".to_string()))?
+            .to_string();
+        let record_id = rec_row
+            .scope
+            .0
+            .get("record_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid scope record_id".to_string()))?;
+        let delta = rec_row
+            .proposed_change
+            .0
+            .get("delta")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| StoreError::Invalid("invalid proposed_change delta".to_string()))?
+            as i32;
+
+        // Load world and check floor
+        self.expire_due_tx(&mut tx, Utc::now()).await?;
+        let (world, _snapshot) = self.load_world(&mut tx, &[flight_id]).await?;
+        let bucket_snapshot =
+            crate::recommendations::find_bucket_and_pool(&world, flight_id, &cabin, record_id)?;
+        let new_bucket_capacity = (bucket_snapshot.bucket_capacity as i64 + delta as i64) as u32;
+        let new_pool_capacity = (bucket_snapshot.pool_capacity as i64 - delta as i64) as u32;
+
+        let floor_ok = crate::recommendations::check_floor_at_apply(
+            &world,
+            flight_id,
+            &cabin,
+            record_id,
+            new_bucket_capacity,
+            new_pool_capacity,
+        )?;
+
+        if !floor_ok {
+            return Err(StoreError::Conflict(
+                "floor invariant violated at apply time".to_string(),
+            ));
+        }
+
+        // Apply capacity change
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE flight_id = $1 AND cabin = $3 AND record_type = 'pool'",
+        )
+        .bind(flight_id)
+        .bind(new_pool_capacity as i32)
+        .bind(&cabin)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one pool record for flight {} cabin {}",
+                flight_id, cabin
+            )));
+        }
+
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE id = $1",
+        )
+        .bind(record_id)
+        .bind(new_bucket_capacity as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one bucket record {}",
+                record_id
+            )));
+        }
+
+        // Get updated committed for after_state
+        let bucket_row: RecordRow = sqlx::query_as(
+            "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+             FROM inventory_records WHERE id = $1"
+        )
+        .bind(record_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let pool_row: RecordRow = sqlx::query_as(
+            "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+             FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND record_type = 'pool'"
+        )
+        .bind(flight_id)
+        .bind(&cabin)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let bucket_committed =
+            bucket_row.blocked_seats + bucket_row.hold_seats + bucket_row.confirmed_seats;
+        let pool_committed =
+            pool_row.blocked_seats + pool_row.hold_seats + pool_row.confirmed_seats;
+
+        let now = Utc::now();
+        let after_state = crate::recommendations::build_after_state(
+            new_bucket_capacity,
+            new_pool_capacity,
+            bucket_committed as u32,
+            pool_committed as u32,
+            &bucket_snapshot,
+            flight_id,
+            &cabin,
+        );
+
+        // Update recommendation
+        sqlx::query(
+            "UPDATE ai_recommendations
+             SET status = 'approved', after_state = $2, updated_at = $3, applied_at = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(Json(after_state.clone()))
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let checks: Vec<GuardrailCheck> =
+            serde_json::from_value(rec_row.guardrail_checks.0).unwrap_or_default();
+
+        Ok(AIRecommendation {
+            id: rec_row.id,
+            scope: rec_row.scope.0,
+            proposed_change: rec_row.proposed_change.0,
+            before_state: rec_row.before_state.0,
+            after_state,
+            status: RecommendationStatus::Approved,
+            guardrail_checks: checks,
+            model_version: rec_row.model_version,
+            created_at: rec_row.created_at,
+            updated_at: now,
+            applied_at: Some(now),
+            applied_by: None,
+        })
+    }
+
+    async fn reject_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+        let rec_row: Option<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations WHERE id = $1 FOR UPDATE"
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut rec_row = rec_row.ok_or(StoreError::RecommendationNotFound(id))?;
+
+        let status = match rec_row.status.as_str() {
+            "pending" => RecommendationStatus::Pending,
+            "auto_applied" => RecommendationStatus::AutoApplied,
+            "approved" => RecommendationStatus::Approved,
+            "rejected" => RecommendationStatus::Rejected,
+            "rolled_back" => RecommendationStatus::RolledBack,
+            _ => {
+                return Err(StoreError::Internal(
+                    "invalid recommendation status".to_string(),
+                ))
+            }
+        };
+
+        if status != RecommendationStatus::Pending {
+            return Err(StoreError::Conflict(
+                "only pending recommendations can be rejected".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        sqlx::query(
+            "UPDATE ai_recommendations SET status = 'rejected', updated_at = $2 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let checks: Vec<GuardrailCheck> =
+            serde_json::from_value(rec_row.guardrail_checks.0).unwrap_or_default();
+
+        Ok(AIRecommendation {
+            id: rec_row.id,
+            scope: rec_row.scope.0,
+            proposed_change: rec_row.proposed_change.0,
+            before_state: rec_row.before_state.0,
+            after_state: rec_row.after_state.0,
+            status: RecommendationStatus::Rejected,
+            guardrail_checks: checks,
+            model_version: rec_row.model_version,
+            created_at: rec_row.created_at,
+            updated_at: now,
+            applied_at: rec_row.applied_at,
+            applied_by: rec_row.applied_by,
+        })
+    }
+
+    async fn rollback_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+        let rec_row: Option<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations WHERE id = $1 FOR UPDATE"
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut rec_row = rec_row.ok_or(StoreError::RecommendationNotFound(id))?;
+
+        let status = match rec_row.status.as_str() {
+            "pending" => RecommendationStatus::Pending,
+            "auto_applied" => RecommendationStatus::AutoApplied,
+            "approved" => RecommendationStatus::Approved,
+            "rejected" => RecommendationStatus::Rejected,
+            "rolled_back" => RecommendationStatus::RolledBack,
+            _ => {
+                return Err(StoreError::Internal(
+                    "invalid recommendation status".to_string(),
+                ))
+            }
+        };
+
+        if !matches!(
+            status,
+            RecommendationStatus::AutoApplied | RecommendationStatus::Approved
+        ) {
+            return Err(StoreError::Conflict(
+                "only auto_applied or approved recommendations can be rolled back".to_string(),
+            ));
+        }
+
+        // Extract before_state
+        let flight_id = rec_row
+            .before_state
+            .0
+            .get("flight_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state flight_id".to_string()))?;
+        let cabin = rec_row
+            .before_state
+            .0
+            .get("cabin")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state cabin".to_string()))?
+            .to_string();
+        let record_id = rec_row
+            .before_state
+            .0
+            .get("record_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state record_id".to_string()))?;
+        let before_bucket_capacity = rec_row
+            .before_state
+            .0
+            .get("bucket_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                StoreError::Invalid("invalid before_state bucket_capacity".to_string())
+            })? as u32;
+        let before_pool_capacity = rec_row
+            .before_state
+            .0
+            .get("pool_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state pool_capacity".to_string()))?
+            as u32;
+
+        // Check floor
+        self.expire_due_tx(&mut tx, Utc::now()).await?;
+        let (world, _snapshot) = self.load_world(&mut tx, &[flight_id]).await?;
+
+        let floor_ok = crate::recommendations::check_floor_at_apply(
+            &world,
+            flight_id,
+            &cabin,
+            record_id,
+            before_bucket_capacity,
+            before_pool_capacity,
+        )?;
+
+        if !floor_ok {
+            return Err(StoreError::Conflict(
+                "floor invariant would be violated on rollback".to_string(),
+            ));
+        }
+
+        // Rollback capacity change
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE flight_id = $1 AND cabin = $3 AND record_type = 'pool'",
+        )
+        .bind(flight_id)
+        .bind(before_pool_capacity as i32)
+        .bind(&cabin)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one pool record for flight {} cabin {}",
+                flight_id, cabin
+            )));
+        }
+
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE id = $1",
+        )
+        .bind(record_id)
+        .bind(before_bucket_capacity as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one bucket record {}",
+                record_id
+            )));
+        }
+
+        let now = Utc::now();
+        sqlx::query(
+            "UPDATE ai_recommendations
+             SET status = 'rolled_back', after_state = $2, updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(Json(rec_row.before_state.0.clone()))
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let before_state = rec_row.before_state.0.clone();
+        let checks: Vec<GuardrailCheck> =
+            serde_json::from_value(rec_row.guardrail_checks.0).unwrap_or_default();
+
+        Ok(AIRecommendation {
+            id: rec_row.id,
+            scope: rec_row.scope.0,
+            proposed_change: rec_row.proposed_change.0,
+            before_state: before_state.clone(),
+            after_state: before_state,
+            status: RecommendationStatus::RolledBack,
+            guardrail_checks: checks,
+            model_version: rec_row.model_version,
+            created_at: rec_row.created_at,
+            updated_at: now,
+            applied_at: rec_row.applied_at,
+            applied_by: rec_row.applied_by,
+        })
+    }
+
     async fn list_flights(&self, query: &FlightListQuery) -> Result<FlightPage, StoreError> {
         let limit = query.limit.unwrap_or(50).clamp(1, 500);
         let offset: i64 = match query.cursor.as_deref() {
@@ -2667,6 +3517,852 @@ impl PostgresStore {
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         }
         self.guardrails_get().await
+    }
+
+    // -- AI Recommendations implementation ------------------------------------
+
+    async fn submit_recommendation(
+        &self,
+        req: RecommendationRequest,
+    ) -> Result<AIRecommendation, StoreError> {
+        if req.delta == 0 {
+            return Err(StoreError::Invalid("delta must be non-zero".to_string()));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.expire_due_tx(&mut tx, Utc::now()).await?;
+
+        // Validate flight exists
+        let flight_row: Option<FlightRow> = sqlx::query_as(&format!(
+            "SELECT {FLIGHT_COLUMNS} FROM flights WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(req.flight_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if flight_row.is_none() {
+            return Err(StoreError::FlightNotFound(req.flight_id));
+        }
+
+        // Validate cabin and record_id
+        let record_row: Option<RecordRow> = sqlx::query_as(
+            "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+             FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND id = $3 AND record_type = 'bucket' FOR UPDATE"
+        )
+        .bind(req.flight_id)
+        .bind(&req.cabin)
+        .bind(req.record_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let record_row = record_row.ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "unknown bucket record {} for flight {} cabin {}",
+                req.record_id, req.flight_id, req.cabin
+            ))
+        })?;
+
+        // Get guardrails
+        let guardrails = self.guardrails_get().await?;
+        let now = Utc::now();
+
+        // Find recent auto_applied for rate limit
+        let recent_auto_applied: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT applied_at FROM ai_recommendations
+             WHERE status = 'auto_applied'
+               AND (scope->>'flight_id')::uuid = $1
+             ORDER BY applied_at DESC LIMIT 1",
+        )
+        .bind(req.flight_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // Resolve config for circuit breaker scope
+        let resolved = crate::recommendations::resolve_guardrail_config(
+            &guardrails,
+            req.flight_id,
+            &req.cabin,
+            req.record_id,
+        );
+
+        // Count trailing hour auto_applied for circuit breaker
+        let trailing_hour_cutoff = now - Duration::hours(1);
+        let scope_condition = match resolved.scope_type.as_str() {
+            "network" => "TRUE".to_string(),
+            "flight" => format!(
+                "(scope->>'flight_id')::uuid = '{}'",
+                resolved.scope_ref.unwrap()
+            ),
+            "cabin" => format!("scope->>'cabin' = '{}'", req.cabin),
+            "bucket" => format!(
+                "(scope->>'record_id')::uuid = '{}'",
+                resolved.scope_ref.unwrap()
+            ),
+            _ => "FALSE".to_string(),
+        };
+        let trailing_hour_auto_applied_count: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM ai_recommendations
+             WHERE status = 'auto_applied'
+               AND applied_at > $1
+               AND {}",
+            scope_condition
+        ))
+        .bind(trailing_hour_cutoff)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // Load world for evaluation
+        let (world, _snapshot) = self.load_world(&mut tx, &[req.flight_id]).await?;
+
+        let eval = crate::recommendations::evaluate_all_controls(
+            &guardrails,
+            req.flight_id,
+            &req.cabin,
+            req.record_id,
+            req.delta,
+            recent_auto_applied,
+            trailing_hour_auto_applied_count as u32,
+            now,
+            &world,
+        )?;
+
+        let scope = crate::recommendations::build_scope(req.flight_id, &req.cabin, req.record_id);
+        let proposed_change =
+            crate::recommendations::build_proposed_change(req.record_id, req.delta);
+        let before_state = crate::recommendations::build_before_state(
+            &eval.bucket_snapshot,
+            req.flight_id,
+            &req.cabin,
+        );
+
+        let status = if eval.floor_failed {
+            RecommendationStatus::Rejected
+        } else if eval.any_other_failed {
+            RecommendationStatus::Pending
+        } else {
+            RecommendationStatus::AutoApplied
+        };
+
+        let mut after_state = serde_json::json!({});
+        let mut applied_at = None;
+
+        if status == RecommendationStatus::AutoApplied {
+            // Apply capacity change in same transaction
+            let new_pool_capacity =
+                (eval.bucket_snapshot.pool_capacity as i64 - req.delta as i64) as i32;
+            let result = sqlx::query(
+                "UPDATE inventory_records
+                 SET total_capacity = $2,
+                     available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                     version = version + 1,
+                     last_updated = now()
+                 WHERE flight_id = $1 AND cabin = $3 AND record_type = 'pool'",
+            )
+            .bind(req.flight_id)
+            .bind(new_pool_capacity)
+            .bind(&req.cabin)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if result.rows_affected() != 1 {
+                return Err(StoreError::Internal(format!(
+                    "expected exactly one pool record for flight {} cabin {}",
+                    req.flight_id, req.cabin
+                )));
+            }
+
+            let new_bucket_capacity =
+                (eval.bucket_snapshot.bucket_capacity as i64 + req.delta as i64) as i32;
+            let result = sqlx::query(
+                "UPDATE inventory_records
+                 SET total_capacity = $2,
+                     available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                     version = version + 1,
+                     last_updated = now()
+                 WHERE id = $1",
+            )
+            .bind(req.record_id)
+            .bind(new_bucket_capacity)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if result.rows_affected() != 1 {
+                return Err(StoreError::Internal(format!(
+                    "expected exactly one bucket record {}",
+                    req.record_id
+                )));
+            }
+
+            // Get updated committed for after_state
+            let bucket_row: RecordRow = sqlx::query_as(
+                "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+                 FROM inventory_records WHERE id = $1"
+            )
+            .bind(req.record_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+            let pool_row: RecordRow = sqlx::query_as(
+                "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+                 FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND record_type = 'pool'"
+            )
+            .bind(req.flight_id)
+            .bind(&req.cabin)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+            let bucket_committed =
+                bucket_row.blocked_seats + bucket_row.hold_seats + bucket_row.confirmed_seats;
+            let pool_committed =
+                pool_row.blocked_seats + pool_row.hold_seats + pool_row.confirmed_seats;
+
+            after_state = crate::recommendations::build_after_state(
+                new_bucket_capacity as u32,
+                new_pool_capacity as u32,
+                bucket_committed as u32,
+                pool_committed as u32,
+                &eval.bucket_snapshot,
+                req.flight_id,
+                &req.cabin,
+            );
+            applied_at = Some(now);
+        }
+
+        let recommendation = AIRecommendation {
+            id: Uuid::new_v4(),
+            scope,
+            proposed_change,
+            before_state,
+            after_state,
+            status,
+            guardrail_checks: eval.checks,
+            model_version: req.model_version,
+            created_at: now,
+            updated_at: now,
+            applied_at,
+            applied_by: None,
+        };
+
+        // Insert recommendation
+        sqlx::query(
+            "INSERT INTO ai_recommendations (id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+        )
+        .bind(recommendation.id)
+        .bind(Json(recommendation.scope.clone()))
+        .bind(Json(recommendation.proposed_change.clone()))
+        .bind(Json(recommendation.before_state.clone()))
+        .bind(Json(recommendation.after_state.clone()))
+        .bind(recommendation.status.as_str())
+        .bind(Json(serde_json::to_value(&recommendation.guardrail_checks).unwrap()))
+        .bind(&recommendation.model_version)
+        .bind(recommendation.created_at)
+        .bind(recommendation.updated_at)
+        .bind(recommendation.applied_at)
+        .bind(recommendation.applied_by)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        Ok(recommendation)
+    }
+
+    async fn list_recommendations(
+        &self,
+        query: &RecommendationListQuery,
+    ) -> Result<AIRecommendationPage, StoreError> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 200);
+        let offset: i64 = match query.cursor.as_deref() {
+            Some(cursor) => cursor.parse().map_err(|_| {
+                StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset"))
+            })?,
+            None => 0,
+        };
+        if offset < 0 {
+            return Err(StoreError::Invalid(
+                "cursor must be a non-negative offset".to_string(),
+            ));
+        }
+
+        let status_filter = query.status.map(|s| s.as_str().to_string());
+
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+
+        let rows: Vec<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations
+             WHERE ($1::text IS NULL OR status = $1)
+             ORDER BY created_at DESC, id DESC
+             OFFSET $2 LIMIT $3"
+        )
+        .bind(status_filter)
+        .bind(offset)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut items: Vec<AIRecommendation> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let status = match row.status.as_str() {
+                    "pending" => RecommendationStatus::Pending,
+                    "auto_applied" => RecommendationStatus::AutoApplied,
+                    "approved" => RecommendationStatus::Approved,
+                    "rejected" => RecommendationStatus::Rejected,
+                    "rolled_back" => RecommendationStatus::RolledBack,
+                    _ => return None,
+                };
+                let checks: Vec<GuardrailCheck> =
+                    serde_json::from_value(row.guardrail_checks.0).unwrap_or_default();
+                Some(AIRecommendation {
+                    id: row.id,
+                    scope: row.scope.0,
+                    proposed_change: row.proposed_change.0,
+                    before_state: row.before_state.0,
+                    after_state: row.after_state.0,
+                    status,
+                    guardrail_checks: checks,
+                    model_version: row.model_version,
+                    created_at: row.created_at,
+                    updated_at: row.updated_at,
+                    applied_at: row.applied_at,
+                    applied_by: row.applied_by,
+                })
+            })
+            .collect();
+
+        let has_more = items.len() > limit as usize;
+        let next_cursor = if has_more {
+            Some((offset + limit).to_string())
+        } else {
+            None
+        };
+        items.truncate(limit as usize);
+
+        Ok(AIRecommendationPage { items, next_cursor })
+    }
+
+    async fn approve_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // Lock the recommendation row
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+        let rec_row: Option<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations WHERE id = $1 FOR UPDATE"
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut rec_row = rec_row.ok_or(StoreError::RecommendationNotFound(id))?;
+
+        let status = match rec_row.status.as_str() {
+            "pending" => RecommendationStatus::Pending,
+            "auto_applied" => RecommendationStatus::AutoApplied,
+            "approved" => RecommendationStatus::Approved,
+            "rejected" => RecommendationStatus::Rejected,
+            "rolled_back" => RecommendationStatus::RolledBack,
+            _ => {
+                return Err(StoreError::Internal(
+                    "invalid recommendation status".to_string(),
+                ))
+            }
+        };
+
+        if status != RecommendationStatus::Pending {
+            return Err(StoreError::Conflict(
+                "only pending recommendations can be approved".to_string(),
+            ));
+        }
+
+        // Extract details
+        let flight_id = rec_row
+            .scope
+            .0
+            .get("flight_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid scope flight_id".to_string()))?;
+        let cabin = rec_row
+            .scope
+            .0
+            .get("cabin")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StoreError::Invalid("invalid scope cabin".to_string()))?
+            .to_string();
+        let record_id = rec_row
+            .scope
+            .0
+            .get("record_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid scope record_id".to_string()))?;
+        let delta = rec_row
+            .proposed_change
+            .0
+            .get("delta")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| StoreError::Invalid("invalid proposed_change delta".to_string()))?
+            as i32;
+
+        // Load world and check floor
+        self.expire_due_tx(&mut tx, Utc::now()).await?;
+        let (world, _snapshot) = self.load_world(&mut tx, &[flight_id]).await?;
+        let bucket_snapshot =
+            crate::recommendations::find_bucket_and_pool(&world, flight_id, &cabin, record_id)?;
+        let new_bucket_capacity = (bucket_snapshot.bucket_capacity as i64 + delta as i64) as u32;
+        let new_pool_capacity = (bucket_snapshot.pool_capacity as i64 - delta as i64) as u32;
+
+        let floor_ok = crate::recommendations::check_floor_at_apply(
+            &world,
+            flight_id,
+            &cabin,
+            record_id,
+            new_bucket_capacity,
+            new_pool_capacity,
+        )?;
+
+        if !floor_ok {
+            return Err(StoreError::Conflict(
+                "floor invariant violated at apply time".to_string(),
+            ));
+        }
+
+        // Apply capacity change
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE flight_id = $1 AND cabin = $3 AND record_type = 'pool'",
+        )
+        .bind(flight_id)
+        .bind(new_pool_capacity as i32)
+        .bind(&cabin)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one pool record for flight {} cabin {}",
+                flight_id, cabin
+            )));
+        }
+
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE id = $1",
+        )
+        .bind(record_id)
+        .bind(new_bucket_capacity as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one bucket record {}",
+                record_id
+            )));
+        }
+
+        // Get updated committed for after_state
+        let bucket_row: RecordRow = sqlx::query_as(
+            "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+             FROM inventory_records WHERE id = $1"
+        )
+        .bind(record_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let pool_row: RecordRow = sqlx::query_as(
+            "SELECT id, flight_id, cabin, record_type, attribute_combination, total_capacity, blocked_seats, hold_seats, confirmed_seats, version
+             FROM inventory_records WHERE flight_id = $1 AND cabin = $2 AND record_type = 'pool'"
+        )
+        .bind(flight_id)
+        .bind(&cabin)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let bucket_committed =
+            bucket_row.blocked_seats + bucket_row.hold_seats + bucket_row.confirmed_seats;
+        let pool_committed =
+            pool_row.blocked_seats + pool_row.hold_seats + pool_row.confirmed_seats;
+
+        let now = Utc::now();
+        let after_state = crate::recommendations::build_after_state(
+            new_bucket_capacity,
+            new_pool_capacity,
+            bucket_committed as u32,
+            pool_committed as u32,
+            &bucket_snapshot,
+            flight_id,
+            &cabin,
+        );
+
+        // Update recommendation
+        sqlx::query(
+            "UPDATE ai_recommendations
+             SET status = 'approved', after_state = $2, updated_at = $3, applied_at = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(Json(after_state.clone()))
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let checks: Vec<GuardrailCheck> =
+            serde_json::from_value(rec_row.guardrail_checks.0).unwrap_or_default();
+
+        Ok(AIRecommendation {
+            id: rec_row.id,
+            scope: rec_row.scope.0,
+            proposed_change: rec_row.proposed_change.0,
+            before_state: rec_row.before_state.0,
+            after_state,
+            status: RecommendationStatus::Approved,
+            guardrail_checks: checks,
+            model_version: rec_row.model_version,
+            created_at: rec_row.created_at,
+            updated_at: now,
+            applied_at: Some(now),
+            applied_by: None,
+        })
+    }
+
+    async fn reject_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+        let rec_row: Option<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations WHERE id = $1 FOR UPDATE"
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut rec_row = rec_row.ok_or(StoreError::RecommendationNotFound(id))?;
+
+        let status = match rec_row.status.as_str() {
+            "pending" => RecommendationStatus::Pending,
+            "auto_applied" => RecommendationStatus::AutoApplied,
+            "approved" => RecommendationStatus::Approved,
+            "rejected" => RecommendationStatus::Rejected,
+            "rolled_back" => RecommendationStatus::RolledBack,
+            _ => {
+                return Err(StoreError::Internal(
+                    "invalid recommendation status".to_string(),
+                ))
+            }
+        };
+
+        if status != RecommendationStatus::Pending {
+            return Err(StoreError::Conflict(
+                "only pending recommendations can be rejected".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        sqlx::query(
+            "UPDATE ai_recommendations SET status = 'rejected', updated_at = $2 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let checks: Vec<GuardrailCheck> =
+            serde_json::from_value(rec_row.guardrail_checks.0).unwrap_or_default();
+
+        Ok(AIRecommendation {
+            id: rec_row.id,
+            scope: rec_row.scope.0,
+            proposed_change: rec_row.proposed_change.0,
+            before_state: rec_row.before_state.0,
+            after_state: rec_row.after_state.0,
+            status: RecommendationStatus::Rejected,
+            guardrail_checks: checks,
+            model_version: rec_row.model_version,
+            created_at: rec_row.created_at,
+            updated_at: now,
+            applied_at: rec_row.applied_at,
+            applied_by: rec_row.applied_by,
+        })
+    }
+
+    async fn rollback_recommendation(&self, id: Uuid) -> Result<AIRecommendation, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        #[derive(FromRow)]
+        struct RecRow {
+            id: Uuid,
+            scope: Json<serde_json::Value>,
+            proposed_change: Json<serde_json::Value>,
+            before_state: Json<serde_json::Value>,
+            after_state: Json<serde_json::Value>,
+            status: String,
+            guardrail_checks: Json<serde_json::Value>,
+            model_version: Option<String>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            applied_at: Option<DateTime<Utc>>,
+            applied_by: Option<Uuid>,
+        }
+        let rec_row: Option<RecRow> = sqlx::query_as(
+            "SELECT id, scope, proposed_change, before_state, after_state, status, guardrail_checks, model_version, created_at, updated_at, applied_at, applied_by
+             FROM ai_recommendations WHERE id = $1 FOR UPDATE"
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let mut rec_row = rec_row.ok_or(StoreError::RecommendationNotFound(id))?;
+
+        let status = match rec_row.status.as_str() {
+            "pending" => RecommendationStatus::Pending,
+            "auto_applied" => RecommendationStatus::AutoApplied,
+            "approved" => RecommendationStatus::Approved,
+            "rejected" => RecommendationStatus::Rejected,
+            "rolled_back" => RecommendationStatus::RolledBack,
+            _ => {
+                return Err(StoreError::Internal(
+                    "invalid recommendation status".to_string(),
+                ))
+            }
+        };
+
+        if !matches!(
+            status,
+            RecommendationStatus::AutoApplied | RecommendationStatus::Approved
+        ) {
+            return Err(StoreError::Conflict(
+                "only auto_applied or approved recommendations can be rolled back".to_string(),
+            ));
+        }
+
+        // Extract before_state
+        let flight_id = rec_row
+            .before_state
+            .0
+            .get("flight_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state flight_id".to_string()))?;
+        let cabin = rec_row
+            .before_state
+            .0
+            .get("cabin")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state cabin".to_string()))?
+            .to_string();
+        let record_id = rec_row
+            .before_state
+            .0
+            .get("record_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state record_id".to_string()))?;
+        let before_bucket_capacity = rec_row
+            .before_state
+            .0
+            .get("bucket_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                StoreError::Invalid("invalid before_state bucket_capacity".to_string())
+            })? as u32;
+        let before_pool_capacity = rec_row
+            .before_state
+            .0
+            .get("pool_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| StoreError::Invalid("invalid before_state pool_capacity".to_string()))?
+            as u32;
+
+        // Check floor
+        self.expire_due_tx(&mut tx, Utc::now()).await?;
+        let (world, _snapshot) = self.load_world(&mut tx, &[flight_id]).await?;
+
+        let floor_ok = crate::recommendations::check_floor_at_apply(
+            &world,
+            flight_id,
+            &cabin,
+            record_id,
+            before_bucket_capacity,
+            before_pool_capacity,
+        )?;
+
+        if !floor_ok {
+            return Err(StoreError::Conflict(
+                "floor invariant would be violated on rollback".to_string(),
+            ));
+        }
+
+        // Rollback capacity change
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE flight_id = $1 AND cabin = $3 AND record_type = 'pool'",
+        )
+        .bind(flight_id)
+        .bind(before_pool_capacity as i32)
+        .bind(&cabin)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one pool record for flight {} cabin {}",
+                flight_id, cabin
+            )));
+        }
+
+        let result = sqlx::query(
+            "UPDATE inventory_records
+             SET total_capacity = $2,
+                 available_seats = $2 - (blocked_seats + hold_seats + confirmed_seats),
+                 version = version + 1,
+                 last_updated = now()
+             WHERE id = $1",
+        )
+        .bind(record_id)
+        .bind(before_bucket_capacity as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Internal(format!(
+                "expected exactly one bucket record {}",
+                record_id
+            )));
+        }
+
+        let now = Utc::now();
+        sqlx::query(
+            "UPDATE ai_recommendations
+             SET status = 'rolled_back', after_state = $2, updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(Json(rec_row.before_state.0.clone()))
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let before_state = rec_row.before_state.0.clone();
+        let checks: Vec<GuardrailCheck> =
+            serde_json::from_value(rec_row.guardrail_checks.0).unwrap_or_default();
+
+        Ok(AIRecommendation {
+            id: rec_row.id,
+            scope: rec_row.scope.0,
+            proposed_change: rec_row.proposed_change.0,
+            before_state: before_state.clone(),
+            after_state: before_state,
+            status: RecommendationStatus::RolledBack,
+            guardrail_checks: checks,
+            model_version: rec_row.model_version,
+            created_at: rec_row.created_at,
+            updated_at: now,
+            applied_at: rec_row.applied_at,
+            applied_by: rec_row.applied_by,
+        })
     }
 
     async fn list_flights(&self, query: &FlightListQuery) -> Result<FlightPage, StoreError> {

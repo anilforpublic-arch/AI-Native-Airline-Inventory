@@ -385,3 +385,56 @@ pub struct OdForecastPageView {
     pub items: Vec<OdForecastView>,
     pub next_cursor: Option<String>,
 }
+
+// -- AI Recommendations (PRD §3.6, §5.2.14) ----------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct AIRecommendationRequest {
+    pub flight_id: Uuid,
+    pub cabin: String,
+    pub record_id: Uuid,
+    pub delta: i32,
+    #[serde(default)]
+    pub model_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AIRecommendationResponse {
+    pub id: Uuid,
+    pub scope: serde_json::Value,
+    pub proposed_change: serde_json::Value,
+    pub before_state: serde_json::Value,
+    pub after_state: serde_json::Value,
+    pub status: crate::recommendations::RecommendationStatus,
+    pub guardrail_checks: Vec<crate::recommendations::GuardrailCheck>,
+    pub model_version: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub applied_at: Option<DateTime<Utc>>,
+    pub applied_by: Option<Uuid>,
+}
+
+impl AIRecommendationResponse {
+    pub fn from_recommendation(rec: &crate::recommendations::AIRecommendation) -> Self {
+        Self {
+            id: rec.id,
+            scope: rec.scope.clone(),
+            proposed_change: rec.proposed_change.clone(),
+            before_state: rec.before_state.clone(),
+            after_state: rec.after_state.clone(),
+            status: rec.status,
+            guardrail_checks: rec.guardrail_checks.clone(),
+            model_version: rec.model_version.clone(),
+            created_at: rec.created_at,
+            updated_at: rec.updated_at,
+            applied_at: rec.applied_at,
+            applied_by: rec.applied_by,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AIRecommendationPageResponse {
+    pub items: Vec<AIRecommendationResponse>,
+    pub next_cursor: Option<String>,
+}

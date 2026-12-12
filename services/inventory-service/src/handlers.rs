@@ -5,6 +5,7 @@ use axum::Json;
 use chrono::{NaiveDate, NaiveTime};
 
 use crate::api::{
+    AIRecommendationPageResponse, AIRecommendationRequest, AIRecommendationResponse,
     AncillaryCapView, AncillaryConsumeRequest, AvailabilityRequest, AvailabilityResponse,
     ConfirmHoldRequest, EquipmentSwapRequest, EquipmentSwapResultView, ErrorBody,
     FlightCreateRequest, FlightListQuery, FlightPageView, FlightView, ForecastListQuery,
@@ -15,7 +16,8 @@ use crate::api::{
 use crate::flights::{EquipmentSwapData, FlightCreateData};
 use crate::store::{
     AncillaryConsumeRequest as StoreAncillaryConsumeRequest, AppState, AvailabilityLegSpec,
-    GuardrailRecord, HoldLegSpec, HoldRequest, StoreError,
+    GuardrailRecord, HoldLegSpec, HoldRequest, RecommendationListQuery, RecommendationRequest,
+    RecommendationStatus, StoreError,
 };
 
 fn error_response(status: StatusCode, code: &str, message: impl std::fmt::Display) -> Response {
@@ -35,6 +37,9 @@ fn map_store_error(err: StoreError) -> Response {
             error_response(StatusCode::NOT_FOUND, "flight_not_found", err)
         }
         StoreError::HoldNotFound(_) => error_response(StatusCode::NOT_FOUND, "hold_not_found", err),
+        StoreError::RecommendationNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "recommendation_not_found", err)
+        }
         StoreError::CabinNotFound { .. } => {
             error_response(StatusCode::BAD_REQUEST, "unknown_cabin", err)
         }
@@ -242,6 +247,91 @@ pub async fn put_guardrails(
 ) -> Response {
     match state.store.guardrails_put(configs).await {
         Ok(guardrails) => Json(guardrails).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+// -- AI Recommendations handlers (PRD §3.6, §5.2.14) -------------------------
+
+/// POST /v1/ai/recommendations — submit an AI recommendation for evaluation
+/// and potential auto-application (Level 2 autonomy).
+pub async fn submit_recommendation(
+    State(state): State<AppState>,
+    Json(req): Json<AIRecommendationRequest>,
+) -> Response {
+    let store_req = RecommendationRequest {
+        flight_id: req.flight_id,
+        cabin: req.cabin,
+        record_id: req.record_id,
+        delta: req.delta,
+        model_version: req.model_version,
+    };
+    match state.store.submit_recommendation(store_req).await {
+        Ok(rec) => (
+            StatusCode::CREATED,
+            Json(AIRecommendationResponse::from_recommendation(&rec)),
+        )
+            .into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// GET /v1/ai/recommendations — list recommendations with optional status filter
+/// and pagination.
+pub async fn list_recommendations(
+    State(state): State<AppState>,
+    Query(query): Query<RecommendationListQuery>,
+) -> Response {
+    // Validate status if provided
+    if let Some(status) = query.status {
+        let _ = status.as_str(); // validates it's a known variant
+    }
+    match state.store.list_recommendations(&query).await {
+        Ok(page) => Json(AIRecommendationPageResponse {
+            items: page
+                .items
+                .iter()
+                .map(AIRecommendationResponse::from_recommendation)
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+        .into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// POST /v1/ai/recommendations/{id}/approve — approve a pending recommendation
+/// (human override, bypasses cap/lock/rate/circuit, re-checks floor).
+pub async fn approve_recommendation(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+) -> Response {
+    match state.store.approve_recommendation(id).await {
+        Ok(rec) => Json(AIRecommendationResponse::from_recommendation(&rec)).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// POST /v1/ai/recommendations/{id}/reject — reject a pending recommendation.
+pub async fn reject_recommendation(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+) -> Response {
+    match state.store.reject_recommendation(id).await {
+        Ok(rec) => Json(AIRecommendationResponse::from_recommendation(&rec)).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+/// POST /v1/ai/recommendations/{id}/rollback — one-click rollback of an
+/// applied recommendation (auto_applied or approved). Restores before_state
+/// iff floor still holds.
+pub async fn rollback_recommendation(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+) -> Response {
+    match state.store.rollback_recommendation(id).await {
+        Ok(rec) => Json(AIRecommendationResponse::from_recommendation(&rec)).into_response(),
         Err(err) => map_store_error(err),
     }
 }

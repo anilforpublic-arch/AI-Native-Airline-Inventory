@@ -3,6 +3,7 @@ pub mod flights;
 pub mod forecasts;
 pub mod handlers;
 pub mod postgres;
+pub mod recommendations;
 pub mod redis;
 pub mod seed;
 pub mod store;
@@ -32,6 +33,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/inventory/guardrails",
             get(handlers::get_guardrails).put(handlers::put_guardrails),
+        )
+        // AI Recommendations (PRD §3.6, §5.2.14) — Level 2 autonomy + approval queue
+        .route(
+            "/v1/ai/recommendations",
+            get(handlers::list_recommendations).post(handlers::submit_recommendation),
+        )
+        .route(
+            "/v1/ai/recommendations/{id}/approve",
+            post(handlers::approve_recommendation),
+        )
+        .route(
+            "/v1/ai/recommendations/{id}/reject",
+            post(handlers::reject_recommendation),
+        )
+        .route(
+            "/v1/ai/recommendations/{id}/rollback",
+            post(handlers::rollback_recommendation),
         )
         // N2: flight management (PRD §4.6.9, FR-FLT-01..05)
         .route(
