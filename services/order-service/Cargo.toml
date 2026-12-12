@@ -30,3 +30,6 @@ tower.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 num-traits = "0.2"
+
+[dev-dependencies]
+tower.workspace = true

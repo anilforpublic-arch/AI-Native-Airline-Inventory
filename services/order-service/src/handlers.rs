@@ -14,8 +14,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::{
-    ErrorBody, MockPaymentAuthorizeRequest, MockPaymentAuthorizeResponse, OrderCreateRequest,
-    OrderListQuery, OrderPage, OrderResponse, OrderUpdateRequest,
+    ErrorBody, MockPaymentAuthorizeRequest, MockPaymentAuthorizeResponse, OrderCancelRequest,
+    OrderCreateRequest, OrderListQuery, OrderPage, OrderRefundRequest, OrderResponse,
+    OrderUpdateRequest, ServicingResponse,
 };
 use crate::store::AppState;
 
@@ -33,7 +34,7 @@ fn map_order_error(err: OrderError) -> Response {
         OrderError::PaymentFailed(_) => (StatusCode::BAD_REQUEST, "payment_failed"),
         OrderError::PaymentNotFound(_) => (StatusCode::NOT_FOUND, "payment_not_found"),
         OrderError::InsufficientInventory => (StatusCode::CONFLICT, "insufficient_inventory"),
-        OrderError::Validation(_) => (StatusCode::BAD_REQUEST, "validation_error"),
+        OrderError::Validation(_) => (StatusCode::CONFLICT, "validation_error"),
         OrderError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
 
@@ -128,6 +129,65 @@ pub async fn mock_payment_authorize(
             };
             Json(response).into_response()
         }
+        Err(err) => map_order_error(err),
+    }
+}
+
+/// Cancel servicing route — POST /v1/orders/{order_id}/cancel
+pub async fn cancel_order(
+    State(state): State<AppState>,
+    Path(order_id): Path<Uuid>,
+    Json(req): Json<OrderCancelRequest>,
+) -> Response {
+    match state
+        .store
+        .cancel_order(crate::api::OrderCancelRequest {
+            order_id,
+            reason: req.reason,
+            version: req.version,
+        })
+        .await
+    {
+        Ok(record) => (
+            StatusCode::OK,
+            Json(ServicingResponse {
+                order_id: record.order.id,
+                new_status: record.order.status,
+                new_payment_status: record.order.payment_status,
+                message: format!("order {} cancelled", order_id),
+            }),
+        )
+            .into_response(),
+        Err(err) => map_order_error(err),
+    }
+}
+
+/// Refund servicing route — POST /v1/orders/{order_id}/refund
+pub async fn refund_order(
+    State(state): State<AppState>,
+    Path(order_id): Path<Uuid>,
+    Json(req): Json<OrderRefundRequest>,
+) -> Response {
+    match state
+        .store
+        .refund_order(crate::api::OrderRefundRequest {
+            order_id,
+            amount: req.amount,
+            reason: req.reason,
+            version: req.version,
+        })
+        .await
+    {
+        Ok(record) => (
+            StatusCode::OK,
+            Json(ServicingResponse {
+                order_id: record.order.id,
+                new_status: record.order.status,
+                new_payment_status: record.order.payment_status,
+                message: format!("order {} refunded", order_id),
+            }),
+        )
+            .into_response(),
         Err(err) => map_order_error(err),
     }
 }

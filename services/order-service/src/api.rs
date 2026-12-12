@@ -3,7 +3,8 @@
 
 use chrono::{DateTime, Utc};
 use order_core::{
-    ItineraryLeg, ItineraryLegCreate, OrderPaymentStatus, OrderStatus, PassengerCreate,
+    ItineraryLeg, ItineraryLegCreate, OrderItem, OrderOffer, OrderPaymentStatus, OrderStatus,
+    PassengerCreate,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,6 +18,8 @@ pub struct OrderResponse {
     pub offer_id: Option<Uuid>,
     pub hold_id: Option<Uuid>,
     pub itinerary_legs: Vec<ItineraryLegResponse>,
+    pub order_items: Vec<OrderItemResponse>,
+    pub order_offers: Vec<OrderOfferResponse>,
     pub customer_id: Option<Uuid>,
     pub total_amount: f64,
     pub currency: String,
@@ -45,6 +48,18 @@ impl OrderResponse {
                 .iter()
                 .map(ItineraryLegResponse::from_leg)
                 .collect(),
+            order_items: order
+                .order
+                .order_items
+                .iter()
+                .map(OrderItemResponse::from_item)
+                .collect(),
+            order_offers: order
+                .order
+                .order_offers
+                .iter()
+                .map(OrderOfferResponse::from_offer)
+                .collect(),
             customer_id: order.order.customer_id,
             total_amount: order.order.total_amount,
             currency: order.order.currency.clone(),
@@ -58,6 +73,68 @@ impl OrderResponse {
                 .iter()
                 .map(PassengerResponse::from_passenger)
                 .collect(),
+        }
+    }
+}
+
+/// Order item response
+#[derive(Debug, Serialize)]
+pub struct OrderItemResponse {
+    pub id: Uuid,
+    pub order_id: Uuid,
+    pub item_type: String,
+    pub product_id: Option<Uuid>,
+    pub description: String,
+    pub unit_amount: f64,
+    pub quantity: i32,
+    pub amount: f64,
+    pub currency: String,
+    pub metadata: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl OrderItemResponse {
+    pub fn from_item(item: &OrderItem) -> Self {
+        Self {
+            id: item.id,
+            order_id: item.order_id,
+            item_type: item.item_type.clone(),
+            product_id: item.product_id,
+            description: item.description.clone(),
+            unit_amount: item.unit_amount,
+            quantity: item.quantity,
+            amount: item.amount,
+            currency: item.currency.clone(),
+            metadata: item.metadata.clone(),
+            created_at: item.created_at,
+            updated_at: item.updated_at,
+        }
+    }
+}
+
+/// Order offer response
+#[derive(Debug, Serialize)]
+pub struct OrderOfferResponse {
+    pub id: Uuid,
+    pub order_id: Uuid,
+    pub offer_id: Uuid,
+    pub amount: f64,
+    pub currency: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl OrderOfferResponse {
+    pub fn from_offer(offer: &OrderOffer) -> Self {
+        Self {
+            id: offer.id,
+            order_id: offer.order_id,
+            offer_id: offer.offer_id,
+            amount: offer.amount,
+            currency: offer.currency.clone(),
+            created_at: offer.created_at,
+            updated_at: offer.updated_at,
         }
     }
 }
@@ -155,6 +232,32 @@ pub struct OrderCreateRequest {
     pub total_amount: f64,
     pub currency: String,
     pub passengers: Vec<PassengerCreate>,
+    #[serde(default)]
+    pub order_items: Vec<OrderItemCreate>,
+    #[serde(default)]
+    pub order_offers: Vec<OrderOfferCreate>,
+}
+
+/// Order item creation request
+#[derive(Debug, Deserialize)]
+pub struct OrderItemCreate {
+    pub item_type: String,
+    pub product_id: Option<Uuid>,
+    pub description: String,
+    pub unit_amount: f64,
+    pub quantity: i32,
+    pub amount: f64,
+    pub currency: String,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+/// Order offer creation request
+#[derive(Debug, Deserialize)]
+pub struct OrderOfferCreate {
+    pub offer_id: Uuid,
+    pub amount: f64,
+    pub currency: String,
 }
 
 /// Order update request

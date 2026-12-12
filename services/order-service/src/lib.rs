@@ -24,6 +24,8 @@ pub fn router(state: AppState) -> Router {
             "/v1/orders/{order_id}",
             get(handlers::get_order).put(handlers::update_order),
         )
+        .route("/v1/orders/{order_id}/cancel", post(handlers::cancel_order))
+        .route("/v1/orders/{order_id}/refund", post(handlers::refund_order))
         .route(
             "/v1/payments/mock/authorize",
             post(handlers::mock_payment_authorize),
