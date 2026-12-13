@@ -55,3 +55,6 @@ utoipa = { version = "4", features = ["axum_extras"] }
 utoipa-swagger-ui = "5"
 tower_governor = { version = "0.8", features = ["axum"] }
 governor = { version = "0.6", features = ["std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+regex = "1"
