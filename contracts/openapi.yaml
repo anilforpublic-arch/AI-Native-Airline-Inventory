@@ -1874,12 +1874,16 @@ components:
           format: double
         currency:
           type: string
+        itinerary_legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/OfferItineraryLeg'
+          description: Ordered itinerary legs (1..n) in request order; empty for legacy components-only offers
         components:
           type: array
           items:
-            type: object
-            additionalProperties: true
-          description: Offer components (flight legs, ancillaries) — ONE Order semantic structure
+            $ref: '#/components/schemas/OfferComponent'
+          description: Offer components — generated flight components first (one per leg, in leg order), then client ancillaries; ONE Order semantic structure
         validity_expires_at:
           type: string
           format: date-time
@@ -1929,6 +1933,132 @@ components:
         personalization_context:
           type: object
           additionalProperties: true
+        itinerary_legs:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/OfferItineraryLeg'
+          description: |
+            Ordered itinerary legs (1..n) for multi-leg offers. When supplied, the API
+            generates one flight component per leg (in leg order) before the client
+            components; a client `flight` component alongside legs is rejected.
+            Omit for legacy components-only creation. Empty arrays, broken route
+            chains (a leg's destination != next leg's origin), and component
+            `leg_index` values past the last leg are rejected with 400
+            validation_error and persist nothing.
+        components:
+          type: array
+          items:
+            $ref: '#/components/schemas/OfferComponentCreate'
+          description: |
+            Client components (ancillary/bundle, or a single flight in legacy mode).
+            Each may carry an optional `leg_index` (0-based position in
+            `itinerary_legs`) tying it to one leg; omit it to apply to the whole
+            itinerary. Supplying `leg_index` without `itinerary_legs` is rejected
+            with 400 validation_error.
+    OfferItineraryLeg:
+      type: object
+      required: [flight_id, flight_number, departure_date, origin, destination, cabin, attribute_combination]
+      properties:
+        flight_id:
+          type: string
+          format: uuid
+        flight_number:
+          type: string
+          example: AA100
+        departure_date:
+          type: string
+          format: date-time
+        origin:
+          type: string
+          example: JFK
+        destination:
+          type: string
+          example: ORD
+        cabin:
+          type: string
+          example: Y
+        attribute_combination:
+          type: object
+          additionalProperties:
+            type: string
+          description: Carried opaquely; may be empty
+    OfferComponent:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        component_type:
+          type: string
+          enum: [flight, ancillary, bundle]
+        product_code:
+          type: string
+        product_name:
+          type: string
+        quantity:
+          type: integer
+        price:
+          type: number
+          format: double
+        currency:
+          type: string
+        attributes:
+          type: object
+          additionalProperties: true
+        leg_index:
+          type: integer
+          minimum: 0
+          nullable: true
+          description: 0-based position in the offer's itinerary_legs this component belongs to; null when untied or on legacy offers
+        flight_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Set on generated per-leg flight components; null otherwise
+        flight_number:
+          type: string
+          nullable: true
+          description: Set on generated per-leg flight components; null otherwise
+        departure_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: Set on generated per-leg flight components; null otherwise
+        origin:
+          type: string
+          nullable: true
+          description: Set on generated per-leg flight components; null otherwise
+        destination:
+          type: string
+          nullable: true
+          description: Set on generated per-leg flight components; null otherwise
+        cabin:
+          type: string
+          nullable: true
+          description: Set on generated per-leg flight components; null otherwise
+        created_at:
+          type: string
+          format: date-time
+    OfferComponentCreate:
+      type: object
+      required: [component_type, product_code, quantity]
+      properties:
+        component_type:
+          type: string
+          enum: [flight, ancillary, bundle]
+        product_code:
+          type: string
+        quantity:
+          type: integer
+        attributes:
+          type: object
+          additionalProperties: true
+        leg_index:
+          type: integer
+          minimum: 0
+          nullable: true
+          description: Optional 0-based tie to one itinerary leg; omit/null for whole-itinerary components. Requires itinerary_legs.
     Order:
       type: object
       properties:
