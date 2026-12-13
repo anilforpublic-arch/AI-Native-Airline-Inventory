@@ -9,3 +9,4 @@ serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
+thiserror = { workspace = true }
