@@ -6,7 +6,6 @@ members = [
     "crates/rules-engine",
     "crates/offer-core",
     "crates/order-core",
-    "crates/observability",
     "crates/notification-core",
     "services/inventory-service",
     "services/product-service",
@@ -15,8 +14,6 @@ members = [
     "services/order-service",
     "services/gateway",
     "services/notification-service",
-    "services/rm-service",
-    "frontend",
 ]
 
 [workspace.package]
@@ -37,7 +34,6 @@ product-core = { path = "crates/product-core" }
 rules-engine = { path = "crates/rules-engine" }
 offer-core = { path = "crates/offer-core" }
 order-core = { path = "crates/order-core" }
-observability = { path = "crates/observability" }
 notification-core = { path = "crates/notification-core" }
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "macros", "bigdecimal"] }
 async-trait = "0.1"
