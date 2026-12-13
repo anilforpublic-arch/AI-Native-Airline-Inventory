@@ -5,13 +5,18 @@
 //! - DATABASE_URL unset -> in-memory backend
 
 use notification_service::{router, store::AppState};
-use observability::init;
 use std::net::SocketAddr;
 use tokio::signal;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init("notification-service");
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new(
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "info,sqlx=warn".into()),
+        ))
+        .with(tracing_subscriber::fmt::layer().json())
+        .init();
 
     let state = match std::env::var("DATABASE_URL") {
         Ok(url) => {

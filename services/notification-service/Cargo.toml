@@ -16,5 +16,5 @@ thiserror = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
-observability = { path = "../../crates/observability" }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 notification-core = { path = "../../crates/notification-core" }

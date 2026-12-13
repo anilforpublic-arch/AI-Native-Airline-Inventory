@@ -3,13 +3,11 @@ pub mod store;
 
 use axum::routing::get;
 use axum::Router;
-use observability::correlation_id_middleware;
 
 use crate::store::AppState;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .layer(correlation_id_middleware())
         .route("/health", get(handlers::health))
         .route("/healthz", get(handlers::healthz))
         .route("/readyz", get(handlers::readyz))
