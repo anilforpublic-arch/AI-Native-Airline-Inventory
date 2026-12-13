@@ -14,6 +14,10 @@ use crate::flights::{
     CabinAdjustment, CabinCurrent, CapacityAction, EquipmentSwapData, FlightCreateData, FlightData,
     FlightListQuery, FlightPage, SwapOutcome,
 };
+use crate::forecasts::{
+    earliest_as_of, generate_baseline_forecasts, ForecastData, ForecastListQuery, ForecastPage,
+    OdForecastData, OdForecastListQuery, OdForecastPage, OdPairData, MODEL_VERSION,
+};
 use crate::store::{
     default_guardrails, demo_bucket_specs, demo_cabin_totals, demo_flight_seeds, seed_record_id,
     AncillaryCapData, AncillaryConsumeRequest, AvailabilityLegRecord, AvailabilityLegSpec,
@@ -162,6 +166,94 @@ struct FlightRow {
 }
 
 const FLIGHT_COLUMNS: &str = "id, flight_number, departure_date, departure_airport, arrival_airport, departure_time, arrival_time, aircraft_type, total_seats, status, created_at, updated_at";
+
+/// Leg forecast row (0002 `forecasts`; NUMERIC(4,3) fractions).
+#[derive(Debug, FromRow)]
+struct ForecastRow {
+    id: Uuid,
+    flight_id: Uuid,
+    forecast_date: NaiveDate,
+    cabin: String,
+    predicted_bookings: i32,
+    predicted_load_factor: Option<sqlx::types::BigDecimal>,
+    confidence_lower: Option<sqlx::types::BigDecimal>,
+    confidence_upper: Option<sqlx::types::BigDecimal>,
+    model_version: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+/// O&D forecast row joined with its pair (0003 `od_forecasts` + `od_pairs`).
+#[derive(Debug, FromRow)]
+struct OdForecastRow {
+    id: Uuid,
+    od_pair_id: Uuid,
+    origin: String,
+    destination: String,
+    departure_date: NaiveDate,
+    cabin: String,
+    predicted_pax: i32,
+    confidence_lower: Option<sqlx::types::BigDecimal>,
+    confidence_upper: Option<sqlx::types::BigDecimal>,
+    model_version: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+fn forecast_from_row(row: &ForecastRow) -> Result<ForecastData, StoreError> {
+    Ok(ForecastData {
+        id: row.id,
+        flight_id: row.flight_id,
+        forecast_date: row.forecast_date,
+        cabin: row.cabin.clone(),
+        predicted_bookings: u32_of(row.predicted_bookings)?,
+        predicted_load_factor: row
+            .predicted_load_factor
+            .as_ref()
+            .map(|v| v.to_string().parse::<f64>().unwrap_or(0.0))
+            .unwrap_or(0.0),
+        confidence_lower: row
+            .confidence_lower
+            .as_ref()
+            .map(|v| v.to_string().parse::<f64>().unwrap_or(0.0))
+            .unwrap_or(0.0),
+        confidence_upper: row
+            .confidence_upper
+            .as_ref()
+            .map(|v| v.to_string().parse::<f64>().unwrap_or(0.0))
+            .unwrap_or(0.0),
+        model_version: row.model_version.clone(),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+fn od_forecast_from_row(row: &OdForecastRow) -> Result<OdForecastData, StoreError> {
+    Ok(OdForecastData {
+        id: row.id,
+        od_pair_id: row.od_pair_id,
+        origin: row.origin.clone(),
+        destination: row.destination.clone(),
+        departure_date: row.departure_date,
+        cabin: row.cabin.clone(),
+        predicted_pax: u32_of(row.predicted_pax)?,
+        confidence_lower: row
+            .confidence_lower
+            .as_ref()
+            .map(|v| v.to_string().parse::<f64>().unwrap_or(0.0))
+            .unwrap_or(0.0),
+        confidence_upper: row
+            .confidence_upper
+            .as_ref()
+            .map(|v| v.to_string().parse::<f64>().unwrap_or(0.0))
+            .unwrap_or(0.0),
+        model_version: row.model_version.clone(),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+const FORECAST_COLUMNS: &str = "id, flight_id, forecast_date, cabin, predicted_bookings, predicted_load_factor, confidence_lower, confidence_upper, model_version, created_at, updated_at";
 
 fn row_to_flight(row: &FlightRow) -> Result<FlightData, StoreError> {
     let obj = row.total_seats.as_object().ok_or_else(|| {
@@ -312,7 +404,16 @@ impl PostgresStore {
         // Deterministic Aurora Air seed network (fixtures/seed-network.json,
         // AC-22 stable ids). Idempotent: early-exits when already loaded.
         crate::seed::load_fixture_network(&store.pool).await?;
+        // Baseline forecasts on EVERY connect (load_fixture_network early-
+        // exits when already loaded, so generation must not live inside it).
+        store.regenerate_forecasts().await?;
         Ok(store)
+    }
+
+    /// Returns the underlying connection pool (test hook for asserting outbox
+    /// rows against `outbox_events`).
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     async fn run_migrations(&self) -> Result<(), StoreError> {
@@ -639,10 +740,10 @@ impl PostgresStore {
                     seats: u32_of(leg.seats)?,
                 });
         }
-        for ((flight_id, cabin), hold_legs) in groups {
+        for ((flight_id, cabin), hold_legs) in &groups {
             let ledger = world
                 .flight_mut(&flight_id)
-                .and_then(|flight| flight.cabins.get_mut(&cabin))
+                .and_then(|flight| flight.cabins.get_mut(cabin.as_str()))
                 .ok_or_else(|| {
                     StoreError::Internal(format!("missing ledger {flight_id}/{cabin}"))
                 })?;
@@ -651,6 +752,28 @@ impl PostgresStore {
                 .map_err(StoreError::from_inventory)?;
         }
         self.write_back(tx, &world, &snapshot).await?;
+
+        // §8.4 `inventory.seat.released` {flight_id, cabin, seats, timestamp}
+        // — one per released leg, atomic with the expired-hold release.
+        for hold_legs in groups.values() {
+            for leg in hold_legs {
+                let payload = serde_json::json!({
+                    "flight_id": leg.flight_id.to_string(),
+                    "cabin": leg.cabin,
+                    "seats": leg.seats,
+                    "timestamp": outbox_value(&now, "timestamp")?,
+                });
+                emit_outbox_tx(
+                    tx,
+                    "inventory",
+                    leg.flight_id,
+                    "inventory.seat.released",
+                    "seat.released",
+                    &payload,
+                )
+                .await?;
+            }
+        }
 
         sqlx::query("UPDATE seat_holds SET status = 'expired' WHERE id = ANY($1)")
             .bind(&expired)
@@ -678,7 +801,7 @@ impl PostgresStore {
         Ok(expired)
     }
 
-    async fn expire_due(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
+    pub async fn expire_due(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let mut tx = self
             .pool
             .begin()
@@ -1071,6 +1194,26 @@ impl InventoryStore for PostgresStore {
         )
         .await?;
 
+        // §8.4 `inventory.seat.allocated` {flight_id, cabin, seats, timestamp}
+        // — one per hold leg, atomic with the hold write.
+        for leg in &hold.legs {
+            let payload = serde_json::json!({
+                "flight_id": leg.flight_id.to_string(),
+                "cabin": leg.cabin,
+                "seats": leg.seats,
+                "timestamp": outbox_value(&now, "timestamp")?,
+            });
+            emit_outbox_tx(
+                &mut tx,
+                "inventory",
+                leg.flight_id,
+                "inventory.seat.allocated",
+                "seat.allocated",
+                &payload,
+            )
+            .await?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1233,6 +1376,26 @@ impl InventoryStore for PostgresStore {
         )
         .await?;
 
+        // §8.4 `inventory.seat.allocated` {flight_id, cabin, seats, timestamp}
+        // — one per confirmed leg, atomic with the hold→confirm write.
+        for leg in &legs {
+            let payload = serde_json::json!({
+                "flight_id": leg.flight_id.to_string(),
+                "cabin": leg.cabin,
+                "seats": u32_of(leg.seats)?,
+                "timestamp": outbox_value(&now, "timestamp")?,
+            });
+            emit_outbox_tx(
+                &mut tx,
+                "inventory",
+                leg.flight_id,
+                "inventory.seat.allocated",
+                "seat.allocated",
+                &payload,
+            )
+            .await?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1331,6 +1494,26 @@ impl InventoryStore for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // §8.4 `inventory.seat.released` {flight_id, cabin, seats, timestamp}
+        // — one per released leg, atomic with the hold release write.
+        for leg in &legs {
+            let payload = serde_json::json!({
+                "flight_id": leg.flight_id.to_string(),
+                "cabin": leg.cabin,
+                "seats": u32_of(leg.seats)?,
+                "timestamp": outbox_value(&now, "timestamp")?,
+            });
+            emit_outbox_tx(
+                &mut tx,
+                "inventory",
+                leg.flight_id,
+                "inventory.seat.released",
+                "seat.released",
+                &payload,
+            )
+            .await?;
+        }
 
         tx.commit()
             .await
@@ -1679,6 +1862,7 @@ impl InventoryStore for PostgresStore {
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.regenerate_forecasts().await?;
         row_to_flight(&row)
     }
 
@@ -1780,6 +1964,7 @@ impl InventoryStore for PostgresStore {
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.regenerate_forecasts().await?;
         row_to_flight(&updated)
     }
 
@@ -1859,10 +2044,108 @@ impl InventoryStore for PostgresStore {
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.regenerate_forecasts().await?;
         Ok(SwapOutcome {
             applied: true,
             invariant_violations: Vec::new(),
             recalculated_flights: 1,
+        })
+    }
+
+    async fn list_forecasts(&self, query: &ForecastListQuery) -> Result<ForecastPage, StoreError> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 500);
+        let offset: i64 = match query.cursor.as_deref() {
+            Some(cursor) => cursor.parse().map_err(|_| {
+                StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset"))
+            })?,
+            None => 0,
+        };
+        if offset < 0 {
+            return Err(StoreError::Invalid(
+                "cursor must be a non-negative offset".to_string(),
+            ));
+        }
+        let rows: Vec<ForecastRow> = sqlx::query_as(&format!(
+            "SELECT {FORECAST_COLUMNS} FROM forecasts
+             WHERE ($1::uuid IS NULL OR flight_id = $1)
+               AND ($2::date IS NULL OR forecast_date >= $2)
+               AND ($3::date IS NULL OR forecast_date <= $3)
+             ORDER BY forecast_date, flight_id, cabin
+             OFFSET $4 LIMIT $5"
+        ))
+        .bind(query.flight_id)
+        .bind(query.date_from)
+        .bind(query.date_to)
+        .bind(offset)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let has_more = rows.len() as i64 > limit;
+        let mut items = Vec::with_capacity(rows.len().min(limit as usize));
+        for row in rows.into_iter().take(limit as usize) {
+            items.push(forecast_from_row(&row)?);
+        }
+        Ok(ForecastPage {
+            items,
+            next_cursor: if has_more {
+                Some((offset + limit).to_string())
+            } else {
+                None
+            },
+        })
+    }
+
+    async fn list_od_forecasts(
+        &self,
+        query: &OdForecastListQuery,
+    ) -> Result<OdForecastPage, StoreError> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 500);
+        let offset: i64 = match query.cursor.as_deref() {
+            Some(cursor) => cursor.parse().map_err(|_| {
+                StoreError::Invalid(format!("cursor '{cursor}' is not a valid offset"))
+            })?,
+            None => 0,
+        };
+        if offset < 0 {
+            return Err(StoreError::Invalid(
+                "cursor must be a non-negative offset".to_string(),
+            ));
+        }
+        let rows: Vec<OdForecastRow> = sqlx::query_as(
+            "SELECT f.id, f.od_pair_id, p.origin, p.destination, f.departure_date,
+                    f.cabin, f.predicted_pax, f.confidence_lower, f.confidence_upper,
+                    f.model_version, f.created_at, f.updated_at
+             FROM od_forecasts f
+             JOIN od_pairs p ON p.id = f.od_pair_id
+             WHERE ($1::text IS NULL OR p.origin = $1)
+               AND ($2::text IS NULL OR p.destination = $2)
+               AND ($3::date IS NULL OR f.departure_date >= $3)
+               AND ($4::date IS NULL OR f.departure_date <= $4)
+             ORDER BY f.departure_date, p.origin, p.destination, f.cabin
+             OFFSET $5 LIMIT $6",
+        )
+        .bind(query.origin.clone())
+        .bind(query.destination.clone())
+        .bind(query.date_from)
+        .bind(query.date_to)
+        .bind(offset)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let has_more = rows.len() as i64 > limit;
+        let mut items = Vec::with_capacity(rows.len().min(limit as usize));
+        for row in rows.into_iter().take(limit as usize) {
+            items.push(od_forecast_from_row(&row)?);
+        }
+        Ok(OdForecastPage {
+            items,
+            next_cursor: if has_more {
+                Some((offset + limit).to_string())
+            } else {
+                None
+            },
         })
     }
 
@@ -1873,6 +2156,8 @@ impl InventoryStore for PostgresStore {
     /// `seed::load_fixture_network`.
     async fn reset(&self) -> Result<(), StoreError> {
         for statement in [
+            "DELETE FROM od_forecasts",
+            "DELETE FROM forecasts",
             "DELETE FROM seat_hold_legs",
             "DELETE FROM seat_holds",
             "DELETE FROM inventory_records",
@@ -1884,7 +2169,10 @@ impl InventoryStore for PostgresStore {
                 .await
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
         }
-        self.seed().await
+        self.seed().await?;
+        // Leave forecasts matching the (demo-only) reseeded network: stale
+        // od_forecasts are gone above, fixtures reload on next connect.
+        self.regenerate_forecasts().await
     }
 }
 
@@ -1903,6 +2191,184 @@ impl PostgresStore {
 }
 
 impl PostgresStore {
+    /// Full baseline regeneration (replace semantics inside one transaction:
+    /// delete `baseline-v1` rows, re-insert planner output chunked like
+    /// `seed::insert_chunked`). Runs on every connect and after every
+    /// successful flight create/update/swap. Reads only flights/od_pairs —
+    /// never writes inventory (D15).
+    pub async fn regenerate_forecasts(&self) -> Result<(), StoreError> {
+        let flight_rows: Vec<FlightRow> =
+            sqlx::query_as(&format!("SELECT {FLIGHT_COLUMNS} FROM flights"))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut flights = Vec::with_capacity(flight_rows.len());
+        for row in &flight_rows {
+            flights.push(row_to_flight(row)?);
+        }
+        #[derive(FromRow)]
+        struct OdPairRow {
+            id: Uuid,
+            origin: String,
+            destination: String,
+            via_legs: serde_json::Value,
+            is_active: bool,
+        }
+        let od_rows: Vec<OdPairRow> =
+            sqlx::query_as("SELECT id, origin, destination, via_legs, is_active FROM od_pairs")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let pairs: Vec<OdPairData> = od_rows
+            .iter()
+            .map(|row| {
+                let via_legs = row
+                    .via_legs
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                OdPairData {
+                    id: row.id,
+                    origin: row.origin.clone(),
+                    destination: row.destination.clone(),
+                    via_legs,
+                    is_active: row.is_active,
+                }
+            })
+            .collect();
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        sqlx::query("DELETE FROM forecasts WHERE model_version = $1")
+            .bind(MODEL_VERSION)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        sqlx::query("DELETE FROM od_forecasts WHERE model_version = $1")
+            .bind(MODEL_VERSION)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let Some(as_of) = earliest_as_of(&flights) else {
+            tx.commit()
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            return Ok(());
+        };
+        let (leg_rows, od_rows) = generate_baseline_forecasts(&flights, &pairs, as_of);
+
+        const FORECASTS_SQL: &str = "
+            INSERT INTO forecasts (id, flight_id, forecast_date, cabin, predicted_bookings,
+                                   predicted_load_factor, confidence_lower, confidence_upper,
+                                   model_version, created_at, updated_at)
+            SELECT r.id, r.flight_id, r.forecast_date, r.cabin, r.predicted_bookings,
+                   r.predicted_load_factor, r.confidence_lower, r.confidence_upper,
+                   r.model_version, r.created_at, r.updated_at
+            FROM jsonb_to_recordset($1::jsonb) AS r(
+                id uuid, flight_id uuid, forecast_date date, cabin text,
+                predicted_bookings integer, predicted_load_factor numeric,
+                confidence_lower numeric, confidence_upper numeric,
+                model_version text, created_at timestamptz, updated_at timestamptz)
+            ON CONFLICT (id) DO UPDATE SET
+                flight_id = EXCLUDED.flight_id,
+                forecast_date = EXCLUDED.forecast_date,
+                cabin = EXCLUDED.cabin,
+                predicted_bookings = EXCLUDED.predicted_bookings,
+                predicted_load_factor = EXCLUDED.predicted_load_factor,
+                confidence_lower = EXCLUDED.confidence_lower,
+                confidence_upper = EXCLUDED.confidence_upper,
+                model_version = EXCLUDED.model_version,
+                created_at = EXCLUDED.created_at,
+                updated_at = EXCLUDED.updated_at";
+
+        let leg_json: Vec<serde_json::Value> = leg_rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id.to_string(),
+                    "flight_id": r.flight_id.to_string(),
+                    "forecast_date": r.forecast_date.format("%Y-%m-%d").to_string(),
+                    "cabin": r.cabin,
+                    "predicted_bookings": r.predicted_bookings,
+                    "predicted_load_factor": format!("{:.3}", r.predicted_load_factor),
+                    "confidence_lower": format!("{:.3}", r.confidence_lower),
+                    "confidence_upper": format!("{:.3}", r.confidence_upper),
+                    "model_version": r.model_version,
+                    "created_at": r.created_at.to_rfc3339(),
+                    "updated_at": r.updated_at.to_rfc3339(),
+                })
+            })
+            .collect();
+        for chunk in leg_json.chunks(500) {
+            sqlx::query(FORECASTS_SQL)
+                .bind(Json(serde_json::Value::Array(chunk.to_vec())))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(format!("forecast insert failed: {e}")))?;
+        }
+
+        const OD_FORECASTS_SQL: &str = "
+            INSERT INTO od_forecasts (id, od_pair_id, departure_date, cabin, predicted_pax,
+                                      confidence_lower, confidence_upper, model_version,
+                                      created_at, updated_at)
+            SELECT r.id, r.od_pair_id, r.departure_date, r.cabin, r.predicted_pax,
+                   r.confidence_lower, r.confidence_upper, r.model_version,
+                   r.created_at, r.updated_at
+            FROM jsonb_to_recordset($1::jsonb) AS r(
+                id uuid, od_pair_id uuid, departure_date date, cabin text,
+                predicted_pax integer, confidence_lower numeric,
+                confidence_upper numeric, model_version text,
+                created_at timestamptz, updated_at timestamptz)
+            ON CONFLICT (id) DO UPDATE SET
+                od_pair_id = EXCLUDED.od_pair_id,
+                departure_date = EXCLUDED.departure_date,
+                cabin = EXCLUDED.cabin,
+                predicted_pax = EXCLUDED.predicted_pax,
+                confidence_lower = EXCLUDED.confidence_lower,
+                confidence_upper = EXCLUDED.confidence_upper,
+                model_version = EXCLUDED.model_version,
+                created_at = EXCLUDED.created_at,
+                updated_at = EXCLUDED.updated_at";
+
+        let od_json: Vec<serde_json::Value> = od_rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id.to_string(),
+                    "od_pair_id": r.od_pair_id.to_string(),
+                    "departure_date": r.departure_date.format("%Y-%m-%d").to_string(),
+                    "cabin": r.cabin,
+                    "predicted_pax": r.predicted_pax,
+                    "confidence_lower": format!("{:.3}", r.confidence_lower),
+                    "confidence_upper": format!("{:.3}", r.confidence_upper),
+                    "model_version": r.model_version,
+                    "created_at": r.created_at.to_rfc3339(),
+                    "updated_at": r.updated_at.to_rfc3339(),
+                })
+            })
+            .collect();
+        for chunk in od_json.chunks(500) {
+            sqlx::query(OD_FORECASTS_SQL)
+                .bind(Json(serde_json::Value::Array(chunk.to_vec())))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(format!("od forecast insert failed: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
     async fn ensure_flight_exists(&self, flight_id: Uuid) -> Result<(), StoreError> {
         let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM flights WHERE id = $1")
             .bind(flight_id)
@@ -2309,6 +2775,7 @@ impl PostgresStore {
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.regenerate_forecasts().await?;
         row_to_flight(&row)
     }
 
@@ -2410,6 +2877,7 @@ impl PostgresStore {
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.regenerate_forecasts().await?;
         row_to_flight(&updated)
     }
 
@@ -2489,6 +2957,7 @@ impl PostgresStore {
         tx.commit()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.regenerate_forecasts().await?;
         Ok(SwapOutcome {
             applied: true,
             invariant_violations: Vec::new(),
@@ -2503,6 +2972,8 @@ impl PostgresStore {
     /// `seed::load_fixture_network`.
     async fn reset(&self) -> Result<(), StoreError> {
         for statement in [
+            "DELETE FROM od_forecasts",
+            "DELETE FROM forecasts",
             "DELETE FROM seat_hold_legs",
             "DELETE FROM seat_holds",
             "DELETE FROM inventory_records",
@@ -2514,6 +2985,9 @@ impl PostgresStore {
                 .await
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
         }
-        self.seed().await
+        self.seed().await?;
+        // Leave forecasts matching the (demo-only) reseeded network: stale
+        // od_forecasts are gone above, fixtures reload on next connect.
+        self.regenerate_forecasts().await
     }
 }
