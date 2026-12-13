@@ -229,7 +229,7 @@ impl NotificationStore for MemoryStore {
         }
 
         // Sort by created_at desc (newest first)
-        templates.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        templates.sort_by_key(|t| std::cmp::Reverse(t.created_at));
 
         // Pagination
         let limit = query.limit.unwrap_or(50).clamp(1, 500) as usize;
@@ -317,7 +317,7 @@ impl NotificationStore for MemoryStore {
         }
 
         // Sort by created_at desc (newest first)
-        notifications.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        notifications.sort_by_key(|n| std::cmp::Reverse(n.created_at));
 
         // Pagination
         let limit = query.limit.unwrap_or(50).clamp(1, 500) as usize;

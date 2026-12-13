@@ -8,7 +8,6 @@ use notification_service::{router, store::AppState};
 use observability::init;
 use std::net::SocketAddr;
 use tokio::signal;
-use tracing;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

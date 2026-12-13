@@ -3,7 +3,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use notification_core::{
-    Channel, CreateTemplateRequest, ListQuery, Notification, NotificationStatus, RenderedTemplate,
+    Channel, CreateTemplateRequest, ListQuery, NotificationStatus, RenderedTemplate,
     SendNotificationRequest, Template,
 };
 use std::collections::HashMap;
