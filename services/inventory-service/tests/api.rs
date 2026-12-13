@@ -221,3 +221,29 @@ async fn guardrails_get_and_put() {
     let body = body_json(response).await;
     assert_eq!(body[0]["capacity_cap_pct"], 25);
 }
+
+#[tokio::test]
+async fn cors_headers_present() {
+    let app = seeded_app();
+
+    // OPTIONS preflight request
+    let response = app
+        .oneshot(
+            Request::options("/v1/flights?limit=1")
+                .header("Origin", "http://localhost:5173")
+                .header("Access-Control-Request-Method", "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    let allow_origin = headers.get("access-control-allow-origin");
+    assert!(
+        allow_origin.is_some(),
+        "Missing Access-Control-Allow-Origin header"
+    );
+    assert_eq!(allow_origin.unwrap(), "*");
+}

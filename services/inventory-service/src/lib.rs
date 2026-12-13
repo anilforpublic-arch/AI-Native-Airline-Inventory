@@ -9,10 +9,26 @@ pub mod store;
 
 use axum::routing::{get, post};
 use axum::Router;
+use tower_http::cors::{Any, CorsLayer};
 
 use crate::store::AppState;
 
 pub fn router(state: AppState) -> Router {
+    // CORS layer for browser SPA access
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::DELETE,
+        ])
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+        ])
+        .allow_credentials(false);
+
     Router::new()
         .route("/health", get(handlers::health))
         .route("/healthz", get(handlers::healthz))
@@ -63,5 +79,6 @@ pub fn router(state: AppState) -> Router {
         // generation-only (seed / flight mutations), never via these routes.
         .route("/v1/forecasts", get(handlers::list_forecasts))
         .route("/v1/od-forecasts", get(handlers::list_od_forecasts))
+        .layer(cors)
         .with_state(state)
 }

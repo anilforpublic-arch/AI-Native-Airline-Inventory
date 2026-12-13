@@ -11,7 +11,7 @@ members = [
     "services/rules-service",
     "services/offer-service",
     "services/order-service",
-    "services/gateway",
+    "frontend",
 ]
 
 [workspace.package]
@@ -36,15 +36,5 @@ sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid"
 async-trait = "0.1"
 jsonschema = "0.20"
 redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
-jsonwebtoken = "12"
-jwks = { version = "0.8", features = ["http"] }
-axum-extra = { version = "0.9", features = ["cookie-private"] }
-tower-http = { version = "0.5", features = ["cors", "trace", "limit"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-metrics = "0.21"
-metrics-exporter-prometheus = "0.13"
-utoipa = { version = "4", features = ["axum_extras"] }
-utoipa-swagger-ui = "5"
-tower_governor = { version = "0.8", features = ["axum"] }
-governor = { version = "0.6", features = ["std"] }
+reqwest = { version = "0.13", features = ["json", "rustls"] }
+gloo-timers = "0.4"

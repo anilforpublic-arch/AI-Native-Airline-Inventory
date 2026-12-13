@@ -1,0 +1,10 @@
+[build]
+target = "wasm32-unknown-unknown"
+dist = "dist"
+
+[serve]
+port = 5240
+address = "0.0.0.0"
+
+[watch]
+ignore = ["target/**", "dist/**", "node_modules/**", "*.log"]
