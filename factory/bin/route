@@ -1,81 +1,51 @@
 #!/usr/bin/env python3
-"""
-Factory route — maps a job's intake risk and surfaces onto a set of agents.
+"""Map intake's risk and surfaces to the job's agent set.
 
 Usage: route <job-id>
 
-The result is recorded in job.json with `job agents`.
+Reads `risk` and `surfaces` from intake.md (through job.json), looks them up in
+config.json's `routing` and `surface_reviewers` tables, and records the result
+in job.json with `job agents`. Prints the agent set.
 """
-
-from __future__ import annotations
 
 import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 FACTORY = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 
-ROUTING = CONFIG["routing"]
-SURFACE_REVIEWERS = CONFIG["surface_reviewers"]
+
+def die(msg):
+    print(f"route: {msg}", file=sys.stderr)
+    sys.exit(1)
 
 
-def die(msg: str, code: int = 1) -> None:
-    sys.stderr.write(f"route: {msg}\n")
-    sys.exit(code)
-
-
-def load_job(job_id: str) -> dict[str, Any]:
-    path = FACTORY / "jobs" / job_id / "job.json"
-    if not path.exists():
-        die(f"job.json not found: {path}")
-    return json.loads(path.read_text())
-
-
-def main() -> int:
-    if len(sys.argv) != 2:
+def main(argv):
+    if len(argv) != 1:
         die("usage: route <job-id>")
-
-    job_id = sys.argv[1]
-
-    result = subprocess.run(
-        [str(FACTORY / "bin" / "job"), "sync", job_id],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode:
-        die(f"job sync failed: {result.stderr}")
-
-    job = load_job(job_id)
-    intake = job.get("intake")
-    if not intake:
-        die("job has no intake")
-
-    risk = intake.get("RISK")
-    if not risk:
-        die("intake missing RISK")
-    if risk not in ROUTING:
-        die(f"unknown risk '{risk}'; valid: {', '.join(ROUTING)}")
-
-    reviewers: dict[str, str] = dict(ROUTING[risk])
-
-    surfaces = intake.get("SURFACES", "none")
-    if surfaces != "none":
-        for s in [x.strip() for x in surfaces.split(",")]:
-            if s not in SURFACE_REVIEWERS:
-                die(f"unknown surface '{s}'; valid: {', '.join(SURFACE_REVIEWERS)}")
-            reviewers.update(SURFACE_REVIEWERS[s])
-
-    subprocess.run(
-        [str(FACTORY / "bin" / "job"), "agents", job_id, json.dumps(reviewers)],
-        check=True,
-    )
-
-    print(f"job {job_id}: reviewers = {reviewers}")
-    return 0
+    job_id = argv[0]
+    job_bin = str(FACTORY / "bin" / "job")
+    res = subprocess.run([job_bin, "sync", job_id], capture_output=True, text=True)
+    if res.returncode != 0:
+        die(res.stderr.strip())
+    job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+    intake = job["intake"] or die(f"{job_id} has no intake.md")
+    risk = CONFIG["routing"].get(intake["risk"]) or die(
+        f"risk {intake['risk']!r} isn't in config.json routing ({', '.join(CONFIG['routing'])})")
+    reviewers = dict(risk)
+    for surface in intake["surfaces"]:
+        extra = CONFIG["surface_reviewers"].get(surface)
+        if extra is None:
+            die(f"surface {surface!r} isn't in config.json surface_reviewers ({', '.join(CONFIG['surface_reviewers'])})")
+        reviewers.update(extra)
+    agents = {"reviewers": reviewers}
+    res = subprocess.run([job_bin, "agents", job_id, json.dumps(agents)], capture_output=True, text=True)
+    if res.returncode != 0:
+        die(res.stderr.strip())
+    print(f"{job_id}: reviewers " + ", ".join(f"{k} {v}" for k, v in reviewers.items()))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main(sys.argv[1:])

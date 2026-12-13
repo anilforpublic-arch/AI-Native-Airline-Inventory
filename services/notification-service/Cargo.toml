@@ -1,0 +1,20 @@
+[package]
+name = "notification-service"
+version = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+sqlx = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+notification-core = { path = "../../crates/notification-core" }
