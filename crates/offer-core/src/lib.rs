@@ -9,4 +9,4 @@ pub use component::{
     AncillaryComponent, BundleComponent, FlightComponent, OfferComponent, OfferComponentType,
 };
 pub use error::{OfferError, Result};
-pub use offer::{Offer, OfferComponentCreate, OfferCreate, OfferStatus};
+pub use offer::{validate_offer_create, Offer, OfferComponentCreate, OfferCreate, OfferStatus};

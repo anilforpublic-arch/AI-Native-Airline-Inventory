@@ -8,7 +8,8 @@ pub mod payment;
 
 pub use error::{OrderError, Result};
 pub use order::{
-    ItineraryLeg, ItineraryLegCreate, Order, OrderCreate, OrderStatus, PassengerCreate,
+    ItineraryLeg, ItineraryLegCreate, Order, OrderCreate, OrderItem, OrderOffer, OrderStatus,
+    PassengerCreate,
 };
 pub use passenger::{Passenger, PassengerDocumentType};
 pub use payment::{

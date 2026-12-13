@@ -12,10 +12,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use inventory_core::AttributeCombination;
 use num_traits::cast::ToPrimitive;
-use offer_core::{Offer, OfferComponent, OfferError, OfferStatus, Result};
+use offer_core::{
+    validate_offer_create, Offer, OfferComponent, OfferComponentType, OfferError, OfferStatus,
+    Result,
+};
 use rules_engine::{Action, EvaluationContext, Rule, RuleDomain, RuleEvaluator};
 use sqlx::types::{BigDecimal, Json};
 use sqlx::{FromRow, PgPool};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -300,7 +304,11 @@ impl MemoryStore {
     }
 
     /// Shared construction logic used by both stores' create paths.
+    /// Validates legs-mode rules before anything is built, so a rejected
+    /// creation persists nothing in either backend.
     fn build_offer(req: &offer_core::OfferCreate) -> Result<Offer> {
+        validate_offer_create(req)?;
+
         let mut offer = Offer::new(
             req.offer_id.clone(),
             req.customer_id,
@@ -308,6 +316,34 @@ impl MemoryStore {
             req.currency.clone(),
             req.validity_expires_at,
         );
+
+        if let Some(legs) = &req.itinerary_legs {
+            offer.itinerary_legs = legs.clone();
+            // One generated flight component per leg, in leg order, before
+            // the client ancillaries. Placeholder pricing per TODO(N6): the
+            // leg's cabin stands in for the product code/name until the
+            // product lookup lands.
+            for (idx, leg) in legs.iter().enumerate() {
+                offer.add_component(OfferComponent {
+                    id: Uuid::new_v4(),
+                    component_type: OfferComponentType::Flight,
+                    product_code: leg.cabin.clone(),
+                    product_name: leg.cabin.clone(),
+                    quantity: 1,
+                    price: 0.0,
+                    currency: offer.currency.clone(),
+                    attributes: BTreeMap::new(),
+                    leg_index: Some(idx),
+                    flight_id: Some(leg.flight_id),
+                    flight_number: Some(leg.flight_number.clone()),
+                    departure_date: Some(leg.departure_date),
+                    origin: Some(leg.origin.clone()),
+                    destination: Some(leg.destination.clone()),
+                    cabin: Some(leg.cabin.clone()),
+                    created_at: Utc::now(),
+                });
+            }
+        }
 
         for comp_req in &req.components {
             // TODO(N6): look up product via product-service for real price/name;
@@ -321,6 +357,13 @@ impl MemoryStore {
                 price: 0.0,
                 currency: offer.currency.clone(),
                 attributes: comp_req.attributes.clone().unwrap_or_default(),
+                leg_index: comp_req.leg_index,
+                flight_id: None,
+                flight_number: None,
+                departure_date: None,
+                origin: None,
+                destination: None,
+                cabin: None,
                 created_at: Utc::now(),
             };
             offer.add_component(component);
@@ -552,6 +595,10 @@ impl PostgresStore {
     fn row_to_offer(row: OfferRow) -> Result<Offer> {
         let components: Vec<OfferComponent> = serde_json::from_value(row.components.0)
             .map_err(|e| OfferError::Internal(format!("components deserialization failed: {e}")))?;
+        let itinerary_legs: Vec<offer_core::FlightComponent> =
+            serde_json::from_value(row.itinerary_legs.0).map_err(|e| {
+                OfferError::Internal(format!("itinerary_legs deserialization failed: {e}"))
+            })?;
 
         Ok(Offer {
             id: row.id,
@@ -560,6 +607,7 @@ impl PostgresStore {
             shopping_session_id: row.shopping_session_id,
             total_price: row.total_price.to_f64().unwrap_or(0.0),
             currency: row.currency,
+            itinerary_legs,
             components,
             validity_expires_at: row.validity_expires_at,
             status: status_from_db(&row.status),
@@ -581,6 +629,7 @@ struct OfferRow {
     shopping_session_id: Option<Uuid>,
     total_price: BigDecimal,
     currency: String,
+    itinerary_legs: Json<serde_json::Value>,
     components: Json<serde_json::Value>,
     validity_expires_at: DateTime<Utc>,
     status: String,
@@ -603,14 +652,18 @@ impl OfferStore for PostgresStore {
             serde_json::to_value(&offer.components)
                 .map_err(|e| OfferError::Internal(e.to_string()))?,
         );
+        let itinerary_legs_json = Json(
+            serde_json::to_value(&offer.itinerary_legs)
+                .map_err(|e| OfferError::Internal(e.to_string()))?,
+        );
         let total_price = to_bigdecimal(offer.total_price)?;
 
         sqlx::query(
             r#"
             INSERT INTO offers (id, offer_id, customer_id, shopping_session_id, total_price, currency,
-                                components, validity_expires_at, status, ai_personalization_score,
+                                itinerary_legs, components, validity_expires_at, status, ai_personalization_score,
                                 version, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             "#,
         )
         .bind(offer.id)
@@ -619,6 +672,7 @@ impl OfferStore for PostgresStore {
         .bind(offer.shopping_session_id)
         .bind(total_price)
         .bind(&offer.currency)
+        .bind(itinerary_legs_json)
         .bind(components_json)
         .bind(offer.validity_expires_at)
         .bind(status_to_db(offer.status))
@@ -762,6 +816,10 @@ impl OfferStore for PostgresStore {
             serde_json::to_value(&offer.components)
                 .map_err(|e| OfferError::Internal(e.to_string()))?,
         );
+        let itinerary_legs_json = Json(
+            serde_json::to_value(&offer.itinerary_legs)
+                .map_err(|e| OfferError::Internal(e.to_string()))?,
+        );
         let total_price = to_bigdecimal(offer.total_price)?;
         let ai_score = offer
             .ai_personalization_score
@@ -769,13 +827,14 @@ impl OfferStore for PostgresStore {
             .transpose()?;
 
         let result = sqlx::query(
-            "UPDATE offers SET total_price = $2, currency = $3, components = $4, validity_expires_at = $5,
-             status = $6, ai_personalization_score = $7, version = $8, updated_at = $9
-             WHERE id = $1 AND version = $10",
+            "UPDATE offers SET total_price = $2, currency = $3, itinerary_legs = $4, components = $5, validity_expires_at = $6,
+             status = $7, ai_personalization_score = $8, version = $9, updated_at = $10
+             WHERE id = $1 AND version = $11",
         )
         .bind(offer.id)
         .bind(total_price)
         .bind(&offer.currency)
+        .bind(itinerary_legs_json)
         .bind(components_json)
         .bind(offer.validity_expires_at)
         .bind(status_to_db(offer.status))
@@ -870,16 +929,21 @@ impl OfferStore for PostgresStore {
             serde_json::to_value(&offer.components)
                 .map_err(|e| OfferError::Internal(e.to_string()))?,
         );
+        let itinerary_legs_json = Json(
+            serde_json::to_value(&offer.itinerary_legs)
+                .map_err(|e| OfferError::Internal(e.to_string()))?,
+        );
         let total_price = to_bigdecimal(offer.total_price)?;
 
         sqlx::query(
-            "UPDATE offers SET total_price = $2, currency = $3, components = $4, validity_expires_at = $5,
-             status = $6, ai_personalization_score = $7, version = $8, updated_at = $9
-             WHERE id = $1 AND version = $10",
+            "UPDATE offers SET total_price = $2, currency = $3, itinerary_legs = $4, components = $5, validity_expires_at = $6,
+             status = $7, ai_personalization_score = $8, version = $9, updated_at = $10
+             WHERE id = $1 AND version = $11",
         )
         .bind(offer.id)
         .bind(total_price)
         .bind(&offer.currency)
+        .bind(itinerary_legs_json)
         .bind(components_json)
         .bind(offer.validity_expires_at)
         .bind(status_to_db(offer.status))
@@ -975,6 +1039,13 @@ mod tests {
             price: 100.0,
             currency: "USD".to_string(),
             attributes: BTreeMap::new(),
+            leg_index: None,
+            flight_id: None,
+            flight_number: None,
+            departure_date: None,
+            origin: None,
+            destination: None,
+            cabin: None,
             created_at: now,
         });
         offer
@@ -1344,11 +1415,13 @@ mod tests {
                     shopping_session_id: None,
                     currency: "USD".to_string(),
                     validity_expires_at: Utc::now() + chrono::Duration::days(1),
+                    itinerary_legs: None,
                     components: vec![offer_core::OfferComponentCreate {
                         component_type: OfferComponentType::Flight,
                         product_code: "ECON-FLEX".to_string(),
                         quantity: 1,
                         attributes: None,
+                        leg_index: None,
                     }],
                 };
                 let record = store.create_offer(req, None).await.unwrap();
@@ -1366,6 +1439,295 @@ mod tests {
             }
             Err(_) => {
                 eprintln!("postgres_conformance skipped: DATABASE_URL not set");
+            }
+        }
+    }
+
+    fn test_leg(
+        flight_number: &str,
+        origin: &str,
+        destination: &str,
+    ) -> offer_core::FlightComponent {
+        use chrono::TimeZone;
+        offer_core::FlightComponent {
+            flight_id: Uuid::new_v4(),
+            flight_number: flight_number.to_string(),
+            departure_date: Utc.with_ymd_and_hms(2030, 6, 1, 8, 0, 0).unwrap(),
+            origin: origin.to_string(),
+            destination: destination.to_string(),
+            cabin: "Y".to_string(),
+            attribute_combination: BTreeMap::new(),
+        }
+    }
+
+    fn component_create(
+        component_type: OfferComponentType,
+        product_code: &str,
+        quantity: u32,
+        leg_index: Option<usize>,
+    ) -> offer_core::OfferComponentCreate {
+        offer_core::OfferComponentCreate {
+            component_type,
+            product_code: product_code.to_string(),
+            quantity,
+            attributes: None,
+            leg_index,
+        }
+    }
+
+    fn multi_leg_create(offer_id: &str) -> offer_core::OfferCreate {
+        offer_core::OfferCreate {
+            offer_id: offer_id.to_string(),
+            customer_id: None,
+            shopping_session_id: None,
+            currency: "USD".to_string(),
+            validity_expires_at: Utc::now() + chrono::Duration::days(30),
+            itinerary_legs: Some(vec![
+                test_leg("AA100", "JFK", "ORD"),
+                test_leg("AA200", "ORD", "DEN"),
+            ]),
+            components: vec![
+                component_create(OfferComponentType::Ancillary, "BAG", 1, None),
+                component_create(OfferComponentType::Ancillary, "MEAL", 1, Some(1)),
+            ],
+        }
+    }
+
+    fn legacy_create(offer_id: &str) -> offer_core::OfferCreate {
+        offer_core::OfferCreate {
+            offer_id: offer_id.to_string(),
+            customer_id: None,
+            shopping_session_id: None,
+            currency: "USD".to_string(),
+            validity_expires_at: Utc::now() + chrono::Duration::days(30),
+            itinerary_legs: None,
+            components: vec![
+                component_create(OfferComponentType::Flight, "ECON-FLEX", 1, None),
+                component_create(OfferComponentType::Ancillary, "BAG", 2, None),
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_multi_leg_generation_order_and_ties() {
+        let store = MemoryStore::new();
+        let record = store
+            .create_offer(multi_leg_create("OFFER-ML-1"), None)
+            .await
+            .unwrap();
+
+        assert_eq!(record.offer.status, OfferStatus::Active);
+        assert_eq!(record.offer.itinerary_legs.len(), 2);
+        assert_eq!(record.offer.itinerary_legs[0].flight_number, "AA100");
+        assert_eq!(record.offer.itinerary_legs[1].flight_number, "AA200");
+
+        let comps = &record.offer.components;
+        assert_eq!(comps.len(), 4);
+
+        // Generated flight components first, in leg order, carrying leg fields.
+        assert_eq!(comps[0].component_type, OfferComponentType::Flight);
+        assert_eq!(comps[0].leg_index, Some(0));
+        assert_eq!(comps[0].flight_number.as_deref(), Some("AA100"));
+        assert_eq!(comps[0].origin.as_deref(), Some("JFK"));
+        assert_eq!(comps[0].destination.as_deref(), Some("ORD"));
+        assert_eq!(comps[0].cabin.as_deref(), Some("Y"));
+        assert!(comps[0].departure_date.is_some());
+        assert!(comps[0].flight_id.is_some());
+
+        assert_eq!(comps[1].component_type, OfferComponentType::Flight);
+        assert_eq!(comps[1].leg_index, Some(1));
+        assert_eq!(comps[1].flight_number.as_deref(), Some("AA200"));
+        assert_eq!(comps[1].origin.as_deref(), Some("ORD"));
+        assert_eq!(comps[1].destination.as_deref(), Some("DEN"));
+
+        // Client ancillaries keep request order; untied stays null, tied keeps index.
+        assert_eq!(comps[2].product_code, "BAG");
+        assert_eq!(comps[2].leg_index, None);
+        assert_eq!(comps[3].product_code, "MEAL");
+        assert_eq!(comps[3].leg_index, Some(1));
+    }
+
+    #[tokio::test]
+    async fn memory_multi_leg_roundtrip_preserves_leg_order() {
+        let store = MemoryStore::new();
+        let created = store
+            .create_offer(multi_leg_create("OFFER-ML-RT"), None)
+            .await
+            .unwrap();
+
+        let fetched = store
+            .get_offer(created.offer.id)
+            .await
+            .unwrap()
+            .expect("multi-leg offer must round-trip");
+        assert_eq!(fetched.offer.itinerary_legs.len(), 2);
+        assert_eq!(fetched.offer.itinerary_legs[0].flight_number, "AA100");
+        assert_eq!(fetched.offer.itinerary_legs[1].flight_number, "AA200");
+        assert_eq!(fetched.offer.components.len(), 4);
+        assert_eq!(fetched.offer.components[1].leg_index, Some(1));
+
+        let (page, _) = store
+            .list_offers(crate::api::OfferListQuery {
+                cursor: None,
+                limit: None,
+                customer_id: None,
+                status: None,
+                shopping_session_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].offer.itinerary_legs.len(), 2);
+        assert_eq!(page[0].offer.components.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn memory_rejections_persist_nothing() {
+        let store = MemoryStore::new();
+
+        // Empty legs.
+        let mut req = multi_leg_create("OFFER-REJ-1");
+        req.itinerary_legs = Some(vec![]);
+        assert!(matches!(
+            store.create_offer(req, None).await,
+            Err(OfferError::Validation(_))
+        ));
+        // Corrected re-post with the same offer_id succeeds: nothing was reserved.
+        store
+            .create_offer(multi_leg_create("OFFER-REJ-1"), None)
+            .await
+            .unwrap();
+
+        // Broken route chain.
+        let mut req = multi_leg_create("OFFER-REJ-2");
+        req.itinerary_legs = Some(vec![
+            test_leg("AA100", "JFK", "ORD"),
+            test_leg("AA300", "DEN", "LAX"),
+        ]);
+        assert!(matches!(
+            store.create_offer(req, None).await,
+            Err(OfferError::Validation(_))
+        ));
+        store
+            .create_offer(multi_leg_create("OFFER-REJ-2"), None)
+            .await
+            .unwrap();
+
+        // Dangling leg_index.
+        let mut req = multi_leg_create("OFFER-REJ-3");
+        req.components = vec![component_create(
+            OfferComponentType::Ancillary,
+            "MEAL",
+            1,
+            Some(5),
+        )];
+        assert!(matches!(
+            store.create_offer(req, None).await,
+            Err(OfferError::Validation(_))
+        ));
+
+        // leg_index without legs (legacy shape).
+        let mut req = legacy_create("OFFER-REJ-4");
+        req.components = vec![component_create(
+            OfferComponentType::Ancillary,
+            "BAG",
+            1,
+            Some(0),
+        )];
+        assert!(matches!(
+            store.create_offer(req, None).await,
+            Err(OfferError::Validation(_))
+        ));
+
+        // Client flight component alongside legs.
+        let mut req = multi_leg_create("OFFER-REJ-5");
+        req.components.push(component_create(
+            OfferComponentType::Flight,
+            "ECON-FLEX",
+            1,
+            None,
+        ));
+        assert!(matches!(
+            store.create_offer(req, None).await,
+            Err(OfferError::Validation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn memory_legacy_payload_unchanged() {
+        let store = MemoryStore::new();
+        let record = store
+            .create_offer(legacy_create("OFFER-LEGACY-1"), None)
+            .await
+            .unwrap();
+
+        assert_eq!(record.offer.status, OfferStatus::Active);
+        assert!(record.offer.itinerary_legs.is_empty());
+        assert_eq!(record.offer.components.len(), 2);
+        assert_eq!(record.offer.components[0].product_code, "ECON-FLEX");
+        assert_eq!(record.offer.components[0].leg_index, None);
+        assert_eq!(record.offer.components[1].product_code, "BAG");
+        assert_eq!(record.offer.components[1].quantity, 2);
+        assert_eq!(record.offer.components[1].leg_index, None);
+    }
+
+    #[tokio::test]
+    async fn memory_single_leg_generation() {
+        let store = MemoryStore::new();
+        let leg = test_leg("AA100", "JFK", "ORD");
+        let flight_id = leg.flight_id;
+        let req = offer_core::OfferCreate {
+            offer_id: "OFFER-SINGLE-1".to_string(),
+            customer_id: None,
+            shopping_session_id: None,
+            currency: "USD".to_string(),
+            validity_expires_at: Utc::now() + chrono::Duration::days(30),
+            itinerary_legs: Some(vec![leg]),
+            components: vec![],
+        };
+
+        let record = store.create_offer(req, None).await.unwrap();
+        assert_eq!(record.offer.itinerary_legs.len(), 1);
+        assert_eq!(record.offer.components.len(), 1);
+        let flight = &record.offer.components[0];
+        assert_eq!(flight.component_type, OfferComponentType::Flight);
+        assert_eq!(flight.leg_index, Some(0));
+        assert_eq!(flight.flight_id, Some(flight_id));
+        assert_eq!(flight.flight_number.as_deref(), Some("AA100"));
+        assert_eq!(flight.origin.as_deref(), Some("JFK"));
+        assert_eq!(flight.destination.as_deref(), Some("ORD"));
+    }
+
+    #[tokio::test]
+    async fn postgres_conformance_multi_leg_roundtrip() {
+        match std::env::var("DATABASE_URL") {
+            Ok(url) => {
+                let store = PostgresStore::connect(&url).await.unwrap();
+                let created = store
+                    .create_offer(multi_leg_create("OFFER-ML-PG"), None)
+                    .await
+                    .unwrap();
+
+                let fetched = store
+                    .get_offer(created.offer.id)
+                    .await
+                    .unwrap()
+                    .expect("multi-leg offer must round-trip from postgres");
+                assert_eq!(fetched.offer.itinerary_legs.len(), 2);
+                assert_eq!(fetched.offer.itinerary_legs[0].flight_number, "AA100");
+                assert_eq!(fetched.offer.itinerary_legs[1].flight_number, "AA200");
+                assert_eq!(fetched.offer.components.len(), 4);
+                assert_eq!(fetched.offer.components[0].leg_index, Some(0));
+                assert_eq!(
+                    fetched.offer.components[0].flight_number.as_deref(),
+                    Some("AA100")
+                );
+                assert_eq!(fetched.offer.components[3].leg_index, Some(1));
+
+                store.delete_offer(created.offer.id).await.unwrap();
+            }
+            Err(_) => {
+                eprintln!("postgres_conformance_multi_leg skipped: DATABASE_URL not set");
             }
         }
     }

@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -34,6 +35,7 @@ impl OrderStatus {
             // Created (hold active) -> Payment flow
             (OrderStatus::Created, OrderStatus::PaymentAuthorized) => true,
             (OrderStatus::Created, OrderStatus::Cancelled) => true,
+            (OrderStatus::Created, OrderStatus::Refunded) => true,
             (OrderStatus::Created, OrderStatus::Expired) => true,
 
             // Payment authorized -> Ticketed
@@ -90,6 +92,8 @@ pub struct Order {
     pub offer_id: Option<Uuid>,
     pub hold_id: Option<Uuid>,
     pub itinerary_legs: Vec<ItineraryLeg>,
+    pub order_items: Vec<OrderItem>,
+    pub order_offers: Vec<OrderOffer>,
     pub customer_id: Option<Uuid>,
     pub total_amount: f64,
     pub currency: String,
@@ -107,6 +111,8 @@ impl Order {
         offer_id: Option<Uuid>,
         hold_id: Option<Uuid>,
         itinerary_legs: Vec<ItineraryLeg>,
+        order_items: Vec<OrderItem>,
+        order_offers: Vec<OrderOffer>,
         customer_id: Option<Uuid>,
         total_amount: f64,
         currency: String,
@@ -118,6 +124,8 @@ impl Order {
             offer_id,
             hold_id,
             itinerary_legs,
+            order_items,
+            order_offers,
             customer_id,
             total_amount,
             currency,
@@ -153,6 +161,83 @@ impl Order {
         self.ticket_number = Some(ticket_number);
         self.updated_at = Utc::now();
         self.version += 1;
+    }
+}
+
+/// Order line item — ONE Order decomposition (FR-ORD-02/04; EMD-style
+/// ancillary line items). item_type is validated by the DB CHECK constraint,
+/// kept as a free-form String in Rust to stay in sync with migration 0006.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderItem {
+    pub id: Uuid,
+    pub order_id: Uuid,
+    pub item_type: String,
+    pub product_id: Option<Uuid>,
+    pub description: String,
+    pub unit_amount: f64,
+    pub quantity: i32,
+    pub amount: f64,
+    pub currency: String,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl OrderItem {
+    pub fn new(
+        order_id: Uuid,
+        item_type: String,
+        product_id: Option<Uuid>,
+        description: String,
+        unit_amount: f64,
+        quantity: i32,
+        amount: f64,
+        currency: String,
+        metadata: Value,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4(),
+            order_id,
+            item_type,
+            product_id,
+            description,
+            unit_amount,
+            quantity,
+            amount,
+            currency,
+            metadata,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// Order offer linkage — connects an order to the accepted offer it was
+/// created from (ONE Order semantic structure).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderOffer {
+    pub id: Uuid,
+    pub order_id: Uuid,
+    pub offer_id: Uuid,
+    pub amount: f64,
+    pub currency: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl OrderOffer {
+    pub fn new(order_id: Uuid, offer_id: Uuid, amount: f64, currency: String) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4(),
+            order_id,
+            offer_id,
+            amount,
+            currency,
+            created_at: now,
+            updated_at: now,
+        }
     }
 }
 

@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use num_traits::cast::ToPrimitive;
 use order_core::{
-    Order, OrderError, OrderPaymentStatus, OrderStatus, Passenger, PassengerDocumentType,
-    PaymentGateway, Result,
+    Order, OrderError, OrderItem, OrderOffer, OrderPaymentStatus, OrderStatus, Passenger,
+    PassengerDocumentType, PaymentGateway, Result,
 };
 use sqlx::types::{BigDecimal, Json};
 use sqlx::{FromRow, PgPool};
@@ -107,11 +107,19 @@ pub trait OrderStore: Send + Sync {
         req: crate::api::MockPaymentAuthorizeRequest,
     ) -> Result<(OrderRecord, order_core::MockPaymentResponse)>;
 
-    /// Cancel an order (FR-ORD servicing)
-    async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord>;
+    /// Cancel an order (FR-ORD servicing). Caller must own the order.
+    async fn cancel_order(
+        &self,
+        req: crate::api::OrderCancelRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord>;
 
-    /// Refund an order (FR-ORD servicing)
-    async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord>;
+    /// Refund an order (FR-ORD servicing). Caller must own the order.
+    async fn refund_order(
+        &self,
+        req: crate::api::OrderRefundRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord>;
 }
 
 /// Shared construction of itinerary legs from a create/change request.
@@ -158,6 +166,62 @@ pub fn build_passengers(
         .collect()
 }
 
+/// Shared construction of order items from a create request.
+pub fn build_order_items(
+    order_id: Uuid,
+    req_items: &[crate::api::OrderItemCreate],
+) -> Vec<OrderItem> {
+    req_items
+        .iter()
+        .map(|i| {
+            OrderItem::new(
+                order_id,
+                i.item_type.clone(),
+                i.product_id,
+                i.description.clone(),
+                i.unit_amount,
+                i.quantity,
+                i.amount,
+                i.currency.clone(),
+                i.metadata.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Shared construction of order offers from a create request.
+pub fn build_order_offers(
+    order_id: Uuid,
+    req_offers: &[crate::api::OrderOfferCreate],
+) -> Vec<OrderOffer> {
+    req_offers
+        .iter()
+        .map(|o| OrderOffer::new(order_id, o.offer_id, o.amount, o.currency.clone()))
+        .collect()
+}
+
+/// Fetch order items for an order (Postgres only; in-memory returns empty).
+pub async fn order_items_for(pool: &sqlx::PgPool, order_id: Uuid) -> Result<Vec<OrderItem>> {
+    let rows: Vec<OrderItemRow> =
+        sqlx::query_as("SELECT * FROM order_items WHERE order_id = $1 ORDER BY created_at")
+            .bind(order_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| OrderError::Internal(e.to_string()))?;
+    Ok(rows.into_iter().map(|r| r.into()).collect())
+}
+
+/// Fetch order offers for an order (Postgres only; in-memory returns empty).
+pub async fn order_offers_for(pool: &sqlx::PgPool, order_id: Uuid) -> Result<Vec<OrderOffer>> {
+    let rows: Vec<OrderOfferRow> =
+        sqlx::query_as("SELECT * FROM order_offers WHERE order_id = $1 ORDER BY created_at")
+            .bind(order_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| OrderError::Internal(e.to_string()))?;
+    Ok(rows.into_iter().map(|r| r.into()).collect())
+}
+
 /// In-memory store implementation
 pub struct MemoryStore {
     orders: tokio::sync::RwLock<std::collections::BTreeMap<Uuid, OrderRecord>>,
@@ -200,15 +264,20 @@ impl OrderStore for MemoryStore {
 
         let legs = build_legs(&req.itinerary_legs);
 
-        let order = Order::new(
+        let mut order = Order::new(
             req.order_id.clone(),
             Some(req.offer_id),
             Some(req.hold_id),
             legs,
+            vec![],
+            vec![],
             req.customer_id,
             req.total_amount,
             req.currency.clone(),
         );
+
+        order.order_items = build_order_items(order.id, &req.order_items);
+        order.order_offers = build_order_offers(order.id, &req.order_offers);
 
         let passengers = build_passengers(order.id, &req.passengers)?;
 
@@ -379,7 +448,11 @@ impl OrderStore for MemoryStore {
         Ok((record, response))
     }
 
-    async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord> {
+    async fn cancel_order(
+        &self,
+        req: crate::api::OrderCancelRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut orders = self.orders.write().await;
         let record = orders
             .get_mut(&req.order_id)
@@ -390,6 +463,13 @@ impl OrderStore for MemoryStore {
                 "Version conflict: expected {}, got {}",
                 record.order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if record.order.customer_id != Some(caller_id) {
+            return Err(OrderError::Forbidden(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         record.order.transition_status(OrderStatus::Cancelled)?;
@@ -406,7 +486,11 @@ impl OrderStore for MemoryStore {
         Ok(record.clone())
     }
 
-    async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord> {
+    async fn refund_order(
+        &self,
+        req: crate::api::OrderRefundRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut orders = self.orders.write().await;
         let record = orders
             .get_mut(&req.order_id)
@@ -417,6 +501,13 @@ impl OrderStore for MemoryStore {
                 "Version conflict: expected {}, got {}",
                 record.order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if record.order.customer_id != Some(caller_id) {
+            return Err(OrderError::Forbidden(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         record.order.transition_status(OrderStatus::Refunded)?;
@@ -462,7 +553,11 @@ impl PostgresStore {
         }
     }
 
-    fn row_to_order(row: OrderRow) -> Result<Order> {
+    fn row_to_order(
+        row: OrderRow,
+        order_items: Vec<OrderItem>,
+        order_offers: Vec<OrderOffer>,
+    ) -> Result<Order> {
         let itinerary_legs: Vec<order_core::ItineraryLeg> =
             serde_json::from_value(row.itinerary_legs.0).map_err(|e| {
                 OrderError::Internal(format!("itinerary_legs deserialization failed: {e}"))
@@ -474,6 +569,8 @@ impl PostgresStore {
             offer_id: row.offer_id,
             hold_id: row.hold_id,
             itinerary_legs,
+            order_items,
+            order_offers,
             customer_id: row.customer_id,
             total_amount: row.total_amount.to_f64().unwrap_or(0.0),
             currency: row.currency,
@@ -543,6 +640,66 @@ struct PassengerRow {
     updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, FromRow)]
+struct OrderItemRow {
+    id: Uuid,
+    order_id: Uuid,
+    item_type: String,
+    product_id: Option<Uuid>,
+    description: String,
+    unit_amount: BigDecimal,
+    quantity: i32,
+    amount: BigDecimal,
+    currency: String,
+    metadata: Json<serde_json::Value>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, FromRow)]
+struct OrderOfferRow {
+    id: Uuid,
+    order_id: Uuid,
+    offer_id: Uuid,
+    amount: BigDecimal,
+    currency: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<OrderItemRow> for OrderItem {
+    fn from(r: OrderItemRow) -> Self {
+        Self {
+            id: r.id,
+            order_id: r.order_id,
+            item_type: r.item_type,
+            product_id: r.product_id,
+            description: r.description,
+            unit_amount: r.unit_amount.to_f64().unwrap_or(0.0),
+            quantity: r.quantity,
+            amount: r.amount.to_f64().unwrap_or(0.0),
+            currency: r.currency,
+            metadata: r.metadata.0,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+impl From<OrderOfferRow> for OrderOffer {
+    fn from(r: OrderOfferRow) -> Self {
+        Self {
+            id: r.id,
+            order_id: r.order_id,
+            offer_id: r.offer_id,
+            amount: r.amount.to_f64().unwrap_or(0.0),
+            currency: r.currency,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
 #[async_trait]
 impl OrderStore for PostgresStore {
     async fn create_order(
@@ -550,15 +707,20 @@ impl OrderStore for PostgresStore {
         req: crate::api::OrderCreateRequest,
         _created_by: Option<Uuid>,
     ) -> Result<(OrderRecord, Vec<PassengerRecord>)> {
-        let order = Order::new(
+        let mut order = Order::new(
             req.order_id.clone(),
             Some(req.offer_id),
             Some(req.hold_id),
             build_legs(&req.itinerary_legs),
+            vec![],
+            vec![],
             req.customer_id,
             req.total_amount,
             req.currency.clone(),
         );
+
+        order.order_items = build_order_items(order.id, &req.order_items);
+        order.order_offers = build_order_offers(order.id, &req.order_offers);
 
         let passengers = build_passengers(order.id, &req.passengers)?;
 
@@ -627,6 +789,52 @@ impl OrderStore for PostgresStore {
             .map_err(|e| Self::map_sqlx_err(e, None))?;
         }
 
+        for item in &order.order_items {
+            sqlx::query(
+                r#"
+                INSERT INTO order_items (id, order_id, item_type, product_id, description,
+                                         unit_amount, quantity, amount, currency, metadata,
+                                         created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                "#,
+            )
+            .bind(item.id)
+            .bind(item.order_id)
+            .bind(&item.item_type)
+            .bind(item.product_id)
+            .bind(&item.description)
+            .bind(to_bigdecimal(item.unit_amount)?)
+            .bind(item.quantity)
+            .bind(to_bigdecimal(item.amount)?)
+            .bind(&item.currency)
+            .bind(Json(serde_json::to_value(&item.metadata)?))
+            .bind(item.created_at)
+            .bind(item.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
+        }
+
+        for offer in &order.order_offers {
+            sqlx::query(
+                r#"
+                INSERT INTO order_offers (id, order_id, offer_id, amount, currency,
+                                          created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                "#,
+            )
+            .bind(offer.id)
+            .bind(offer.order_id)
+            .bind(offer.offer_id)
+            .bind(to_bigdecimal(offer.amount)?)
+            .bind(&offer.currency)
+            .bind(offer.created_at)
+            .bind(offer.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Self::map_sqlx_err(e, None))?;
+        }
+
         tx.commit().await.map_err(|e| Self::map_sqlx_err(e, None))?;
 
         Ok((OrderRecord { order }, passengers))
@@ -640,7 +848,9 @@ impl OrderStore for PostgresStore {
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let Some(row) = row else { return Ok(None) };
-        let order = Self::row_to_order(row)?;
+        let order_items = order_items_for(&self.pool, id).await?;
+        let order_offers = order_offers_for(&self.pool, id).await?;
+        let order = Self::row_to_order(row, order_items, order_offers)?;
 
         let passenger_rows: Vec<PassengerRow> =
             sqlx::query_as("SELECT * FROM passengers WHERE order_id = $1 ORDER BY created_at")
@@ -668,7 +878,9 @@ impl OrderStore for PostgresStore {
 
         let Some(row) = row else { return Ok(None) };
         let id = row.id;
-        let order = Self::row_to_order(row)?;
+        let order_items = order_items_for(&self.pool, id).await?;
+        let order_offers = order_offers_for(&self.pool, id).await?;
+        let order = Self::row_to_order(row, order_items, order_offers)?;
 
         let passenger_rows: Vec<PassengerRow> =
             sqlx::query_as("SELECT * FROM passengers WHERE order_id = $1 ORDER BY created_at")
@@ -723,9 +935,15 @@ impl OrderStore for PostgresStore {
 
         let mut records: Vec<OrderRecord> = rows
             .into_iter()
-            .map(Self::row_to_order)
-            .map(|o| o.map(|order| OrderRecord { order }))
+            .map(|row| Self::row_to_order(row, vec![], vec![]).map(|order| OrderRecord { order }))
             .collect::<std::result::Result<_, OrderError>>()?;
+
+        // Hydrate line items per order (N+1 acceptable for list pagination; page size capped at 200).
+        for record in &mut records {
+            let id = record.order.id;
+            record.order.order_items = order_items_for(&self.pool, id).await?;
+            record.order.order_offers = order_offers_for(&self.pool, id).await?;
+        }
 
         let next_cursor = if records.len() as i64 > limit {
             records.truncate(limit as usize);
@@ -770,7 +988,7 @@ impl OrderStore for PostgresStore {
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let mut order = row
-            .map(Self::row_to_order)
+            .map(|r| Self::row_to_order(r, vec![], vec![]))
             .transpose()?
             .ok_or(OrderError::NotFound(id))?;
 
@@ -912,7 +1130,11 @@ impl OrderStore for PostgresStore {
         Ok((record, response))
     }
 
-    async fn cancel_order(&self, req: crate::api::OrderCancelRequest) -> Result<OrderRecord> {
+    async fn cancel_order(
+        &self,
+        req: crate::api::OrderCancelRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut tx = self
             .pool
             .begin()
@@ -926,7 +1148,7 @@ impl OrderStore for PostgresStore {
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let mut order = row
-            .map(Self::row_to_order)
+            .map(|r| Self::row_to_order(r, vec![], vec![]))
             .transpose()?
             .ok_or(OrderError::NotFound(req.order_id))?;
 
@@ -935,6 +1157,13 @@ impl OrderStore for PostgresStore {
                 "Version conflict: expected {}, got {}",
                 order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if order.customer_id != Some(caller_id) {
+            return Err(OrderError::Forbidden(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         order.transition_status(OrderStatus::Cancelled)?;
@@ -972,7 +1201,11 @@ impl OrderStore for PostgresStore {
         Ok(OrderRecord { order })
     }
 
-    async fn refund_order(&self, req: crate::api::OrderRefundRequest) -> Result<OrderRecord> {
+    async fn refund_order(
+        &self,
+        req: crate::api::OrderRefundRequest,
+        caller_id: Uuid,
+    ) -> Result<OrderRecord> {
         let mut tx = self
             .pool
             .begin()
@@ -986,7 +1219,7 @@ impl OrderStore for PostgresStore {
             .map_err(|e| Self::map_sqlx_err(e, None))?;
 
         let mut order = row
-            .map(Self::row_to_order)
+            .map(|r| Self::row_to_order(r, vec![], vec![]))
             .transpose()?
             .ok_or(OrderError::NotFound(req.order_id))?;
 
@@ -995,6 +1228,13 @@ impl OrderStore for PostgresStore {
                 "Version conflict: expected {}, got {}",
                 order.version, req.version
             )));
+        }
+
+        // Ownership check: caller must own the order
+        if order.customer_id != Some(caller_id) {
+            return Err(OrderError::Forbidden(
+                "caller does not own this order".to_string(),
+            ));
         }
 
         order.transition_status(OrderStatus::Refunded)?;
