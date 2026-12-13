@@ -16,5 +16,4 @@ thiserror = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
-observability = { path = "../../crates/observability" }
 notification-core = { path = "../../crates/notification-core" }
