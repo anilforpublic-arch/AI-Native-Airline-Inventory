@@ -13,10 +13,25 @@ use crate::flights::{
     validate_flight_create, EquipmentSwapData, FlightCreateData, FlightData, FlightListQuery,
     FlightPage, SwapOutcome,
 };
+use crate::forecasts::{
+    earliest_as_of, generate_baseline_forecasts, paginate_forecasts, paginate_od_forecasts,
+    ForecastData, ForecastListQuery, ForecastPage, OdForecastData, OdForecastListQuery,
+    OdForecastPage, OdPairData,
+};
 
 pub const DEMO_FLIGHT_ID: Uuid = Uuid::from_u128(0x4000_8000_0000_0000_0000_0000_0000_0101);
 pub const DEMO_FLIGHT_ID_RETURN: Uuid = Uuid::from_u128(0x4000_8000_0000_0000_0000_0000_0000_0102);
 pub const DEMO_GUARDRAIL_ID: Uuid = Uuid::from_u128(0x4000_8000_0000_0000_0000_0000_0000_ca01);
+/// Demo O&D pair ids (uuid5 of `ODP-OD-DEN-LAX` / `ODP-OD-LAX-DEN`, mirroring
+/// the fixture network's pair ids) — stable so seeded forecasts are
+/// deterministic. `uuid::new_v5` is not const, hence functions.
+pub fn demo_od_pair_den_lax() -> Uuid {
+    Uuid::new_v5(&crate::seed::SEED_NAMESPACE, b"ODP-OD-DEN-LAX")
+}
+
+pub fn demo_od_pair_lax_den() -> Uuid {
+    Uuid::new_v5(&crate::seed::SEED_NAMESPACE, b"ODP-OD-LAX-DEN")
+}
 
 pub fn seed_record_id(flight: u16, cabin: u8, record: u8) -> Uuid {
     Uuid::from_u128(
@@ -305,6 +320,16 @@ pub trait InventoryStore: Send + Sync {
         req: EquipmentSwapData,
     ) -> Result<SwapOutcome, StoreError>;
 
+    // -- Baseline demand forecasts (read-only, D15) ------------------------
+
+    /// Filtered, cursor-paginated leg forecasts (OpenAPI `GET /v1/forecasts`).
+    async fn list_forecasts(&self, query: &ForecastListQuery) -> Result<ForecastPage, StoreError>;
+    /// Filtered, cursor-paginated O&D forecasts (`GET /v1/od-forecasts`).
+    async fn list_od_forecasts(
+        &self,
+        query: &OdForecastListQuery,
+    ) -> Result<OdForecastPage, StoreError>;
+
     async fn reset(&self) -> Result<(), StoreError>;
 }
 
@@ -409,6 +434,33 @@ pub struct MemoryStore {
     /// Kept OUTSIDE `WorldState` so BR-01 seat sums are unaffected (Q27=A).
     /// Lock order: `flight_meta` → `world` → `ancillary_caps`.
     ancillary_caps: Mutex<BTreeMap<(Uuid, String, Uuid), MemoryAncillaryCap>>,
+    /// Demo O&D pairs (DEN→LAX / LAX→DEN, seeded like the demo flights) and
+    /// the generated baseline forecasts keyed by row id. Lock order:
+    /// `flight_meta` → `world` → `ancillary_caps` → `od_pairs` → forecasts.
+    od_pairs: Mutex<BTreeMap<Uuid, OdPairData>>,
+    forecasts: Mutex<BTreeMap<Uuid, ForecastData>>,
+    od_forecasts: Mutex<BTreeMap<Uuid, OdForecastData>>,
+}
+
+/// Seed the two demo O&D pairs (direct DEN→LAX, LAX→DEN) the memory backend
+/// serves forecasts against; Postgres gets its pairs from the fixture seed.
+fn demo_od_pairs() -> Vec<OdPairData> {
+    vec![
+        OdPairData {
+            id: demo_od_pair_den_lax(),
+            origin: "DEN".to_string(),
+            destination: "LAX".to_string(),
+            via_legs: vec!["DEN-LAX".to_string()],
+            is_active: true,
+        },
+        OdPairData {
+            id: demo_od_pair_lax_den(),
+            origin: "LAX".to_string(),
+            destination: "DEN".to_string(),
+            via_legs: vec!["LAX-DEN".to_string()],
+            is_active: true,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -427,6 +479,9 @@ impl MemoryStore {
             guardrails: Mutex::new(default_guardrails()),
             flight_meta: Mutex::new(BTreeMap::new()),
             ancillary_caps: Mutex::new(BTreeMap::new()),
+            od_pairs: Mutex::new(BTreeMap::new()),
+            forecasts: Mutex::new(BTreeMap::new()),
+            od_forecasts: Mutex::new(BTreeMap::new()),
         };
         store.seed().expect("seed demo flights");
         store
@@ -508,6 +563,47 @@ impl MemoryStore {
         let cabins: Vec<String> = totals.keys().cloned().collect();
         for seed in demo_flight_seeds() {
             self.open_ancillary_caps(seed.flight_id, &cabins)?;
+        }
+        // Demo O&D pairs + baseline forecasts inside seeding, so a fresh
+        // AppState::memory() serves forecasts with no manual step (and
+        // reset() regenerates them exactly like flights).
+        {
+            let mut pairs = self.od_pairs.lock().unwrap();
+            pairs.clear();
+            for pair in demo_od_pairs() {
+                pairs.insert(pair.id, pair);
+            }
+        }
+        drop(world);
+        self.regenerate_forecasts()
+    }
+
+    /// Full baseline regeneration from current `flight_meta` + `od_pairs`
+    /// (replace semantics — deterministic ids make it byte-identical on
+    /// re-run). Called at seed time and after every successful flight
+    /// create/update/equipment-swap; never touches `WorldState` (D15).
+    pub fn regenerate_forecasts(&self) -> Result<(), StoreError> {
+        let flights: Vec<FlightData> = self.flight_meta.lock().unwrap().values().cloned().collect();
+        let pairs: Vec<OdPairData> = self.od_pairs.lock().unwrap().values().cloned().collect();
+        let Some(as_of) = earliest_as_of(&flights) else {
+            self.forecasts.lock().unwrap().clear();
+            self.od_forecasts.lock().unwrap().clear();
+            return Ok(());
+        };
+        let (leg_rows, od_rows) = generate_baseline_forecasts(&flights, &pairs, as_of);
+        {
+            let mut map = self.forecasts.lock().unwrap();
+            map.clear();
+            for row in leg_rows {
+                map.insert(row.id, row);
+            }
+        }
+        {
+            let mut map = self.od_forecasts.lock().unwrap();
+            map.clear();
+            for row in od_rows {
+                map.insert(row.id, row);
+            }
         }
         Ok(())
     }
@@ -949,6 +1045,7 @@ impl InventoryStore for MemoryStore {
         drop(world);
         drop(meta);
         self.open_ancillary_caps(id, &cabins)?;
+        self.regenerate_forecasts()?;
         Ok(data)
     }
 
@@ -991,6 +1088,9 @@ impl InventoryStore for MemoryStore {
             updated_at: Utc::now(),
         };
         meta.insert(flight_id, updated.clone());
+        drop(world);
+        drop(meta);
+        self.regenerate_forecasts()?;
         Ok(updated)
     }
 
@@ -1034,11 +1134,65 @@ impl InventoryStore for MemoryStore {
             ..existing
         };
         meta.insert(flight_id, updated);
+        drop(world);
+        drop(meta);
+        self.regenerate_forecasts()?;
         Ok(SwapOutcome {
             applied: true,
             invariant_violations: Vec::new(),
             recalculated_flights: 1,
         })
+    }
+
+    async fn list_forecasts(&self, query: &ForecastListQuery) -> Result<ForecastPage, StoreError> {
+        let map = self.forecasts.lock().unwrap();
+        let mut items: Vec<ForecastData> = map
+            .values()
+            .filter(|row| {
+                query.flight_id.is_none_or(|id| row.flight_id == id)
+                    && query.date_from.is_none_or(|date| row.forecast_date >= date)
+                    && query.date_to.is_none_or(|date| row.forecast_date <= date)
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            (a.forecast_date, a.flight_id, &a.cabin).cmp(&(b.forecast_date, b.flight_id, &b.cabin))
+        });
+        paginate_forecasts(items, query)
+    }
+
+    async fn list_od_forecasts(
+        &self,
+        query: &OdForecastListQuery,
+    ) -> Result<OdForecastPage, StoreError> {
+        let map = self.od_forecasts.lock().unwrap();
+        let mut items: Vec<OdForecastData> = map
+            .values()
+            .filter(|row| {
+                query
+                    .origin
+                    .as_deref()
+                    .is_none_or(|origin| origin == row.origin)
+                    && query
+                        .destination
+                        .as_deref()
+                        .is_none_or(|dest| dest == row.destination)
+                    && query
+                        .date_from
+                        .is_none_or(|date| row.departure_date >= date)
+                    && query.date_to.is_none_or(|date| row.departure_date <= date)
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            (a.departure_date, &a.origin, &a.destination, &a.cabin).cmp(&(
+                b.departure_date,
+                &b.origin,
+                &b.destination,
+                &b.cabin,
+            ))
+        });
+        paginate_od_forecasts(items, query)
     }
 
     async fn reset(&self) -> Result<(), StoreError> {
